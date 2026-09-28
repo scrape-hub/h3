@@ -9,3 +9,10 @@ members = [
     "examples",
 ]
 resolver = "2"
+
+# h3-quinn uses `Connection::hold_transmit` and `Connection::close_transport`
+# of the scrape-hub/quinn fork.
+[patch.crates-io]
+quinn = { git = "https://github.com/scrape-hub/quinn", tag = "koon-1.0.0" }
+quinn-proto = { git = "https://github.com/scrape-hub/quinn", tag = "koon-1.0.0" }
+quinn-udp = { git = "https://github.com/scrape-hub/quinn", tag = "koon-1.0.0" }

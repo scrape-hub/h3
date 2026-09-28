@@ -512,6 +512,13 @@ impl Settings {
         None
     }
 
+    /// The settings `(identifier, value)` in the order they were received.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
+        self.entries[..self.len]
+            .iter()
+            .map(|(id, value)| (id.0, *value))
+    }
+
     pub(crate) fn encode<T: BufMut>(&self, buf: &mut T) {
         self.encode_header(buf);
         for (id, val) in self.entries[..self.len].iter() {

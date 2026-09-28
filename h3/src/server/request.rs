@@ -26,6 +26,16 @@ use crate::{
 
 use super::{connection::RequestEnd, stream::RequestStream};
 
+/// The request headers and the stream to read the body from and write the response to,
+/// once a request has been resolved.
+type ResolvedHeaders<C, B> = Result<
+    (
+        Request<()>,
+        RequestStream<<C as quic::OpenStreams<B>>::BidiStream, B>,
+    ),
+    StreamError,
+>;
+
 /// Helper struct to await the request headers and return a `Request` object
 pub struct RequestResolver<C, B>
 where
@@ -66,12 +76,10 @@ where
 {
     /// Returns a future to await the request headers and return a `Request` object
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
-    pub async fn resolve_request(
-        mut self,
-    ) -> Result<(Request<()>, RequestStream<C::BidiStream, B>), StreamError> {
+    pub async fn resolve_request(mut self) -> ResolvedHeaders<C, B> {
         let frame = std::future::poll_fn(|cx| self.frame_stream.poll_next(cx)).await;
         let req = self.accept_with_frame(frame)?;
-        Ok(req.resolve().await?)
+        req.resolve().await
     }
 
     /// Accepts a http request where the first frame has already been read and decoded.
@@ -192,9 +200,7 @@ where
 
     /// Finishes the resolution of the request
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
-    pub async fn resolve(
-        mut self,
-    ) -> Result<(Request<()>, RequestStream<C::BidiStream, B>), StreamError> {
+    pub async fn resolve(mut self) -> ResolvedHeaders<C, B> {
         let fields = match self.decoded {
             Ok(v) => v.fields,
             Err(cancel_size) => {

@@ -5,6 +5,7 @@
 
 use std::{
     convert::TryInto,
+    fmt,
     future::Future,
     pin::Pin,
     sync::Arc,
@@ -14,6 +15,7 @@ use std::{
 use bytes::{Buf, Bytes};
 
 use futures::{
+    future::{FutureExt, Shared},
     ready,
     stream::{self},
     Stream, StreamExt,
@@ -26,7 +28,6 @@ use h3::{
     error::Code,
     quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, WriteBuf},
 };
-use tokio_util::sync::ReusableBoxFuture;
 
 #[cfg(feature = "tracing")]
 use tracing::instrument;
@@ -46,6 +47,7 @@ pub struct Connection {
     opening_bi: Option<BoxStreamSync<'static, <OpenBi<'static> as Future>::Output>>,
     incoming_uni: BoxStreamSync<'static, <AcceptUni<'static> as Future>::Output>,
     opening_uni: Option<BoxStreamSync<'static, <OpenUni<'static> as Future>::Output>>,
+    zero_rtt: Option<ZeroRtt>,
 }
 
 impl Connection {
@@ -61,8 +63,106 @@ impl Connection {
                 Some((conn.accept_uni().await, conn))
             })),
             opening_uni: None,
+            zero_rtt: None,
         }
     }
+
+    /// Create a [`Connection`] from a client connection that sends 0-RTT
+    /// data, as [`quinn::Connecting::into_0rtt`] returns it.
+    ///
+    /// Requests sent before the handshake completes go out as 0-RTT data;
+    /// the application decides for each request whether that is acceptable
+    /// (0-RTT data can be replayed, so browsers send only idempotent requests
+    /// early). To hold a request back until the handshake is complete, await
+    /// [`ZeroRtt::accepted`] before sending it.
+    ///
+    /// Streams are accepted only after the handshake: if the server rejects
+    /// the 0-RTT data, the h3 connection fails with a
+    /// [`ConnectionErrorIncoming::Undefined`] holding [`ZeroRttRejected`],
+    /// without closing the QUIC connection, and so do its streams. The QUIC
+    /// connection then continues in 1-RTT, and a new h3 connection built on
+    /// it with [`Connection::new`] finds the server's streams untouched.
+    /// Let the old h3 connection driver end (it returns that error) before
+    /// dropping the old `SendRequest`s: a driver that sees the last
+    /// `SendRequest` dropped first closes the QUIC connection, unless its
+    /// fingerprint leaves the connection to the idle timeout.
+    ///
+    /// For HTTP/3 settings remembered for 0-RTT, see
+    /// `h3::client::Builder::zero_rtt_settings`.
+    pub fn new_0rtt(conn: quinn::Connection, accepted: quinn::ZeroRttAccepted) -> (Self, ZeroRtt) {
+        let zero_rtt = ZeroRtt(accepted.shared());
+        let mut this = Self::new(conn);
+        this.zero_rtt = Some(zero_rtt.clone());
+        (this, zero_rtt)
+    }
+
+    /// Ready once no 0-RTT handshake is pending; an error if the server
+    /// rejected the 0-RTT data.
+    fn poll_zero_rtt(
+        &mut self,
+        cx: &mut task::Context<'_>,
+    ) -> Poll<Result<(), ConnectionErrorIncoming>> {
+        if let Some(zero_rtt) = &mut self.zero_rtt {
+            if !ready!(zero_rtt.0.poll_unpin(cx)) {
+                return Poll::Ready(Err(zero_rtt_rejected()));
+            }
+            self.zero_rtt = None;
+        }
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// The outcome of the 0-RTT handshake of a connection built with
+/// [`Connection::new_0rtt`].
+#[derive(Clone)]
+pub struct ZeroRtt(Shared<quinn::ZeroRttAccepted>);
+
+impl ZeroRtt {
+    /// Waits for the handshake to complete; `true` if the server accepted
+    /// the 0-RTT data.
+    pub async fn accepted(&self) -> bool {
+        self.0.clone().await
+    }
+
+    /// Whether the server accepted the 0-RTT data, once the handshake is
+    /// complete.
+    pub fn is_accepted(&self) -> Option<bool> {
+        self.0.clone().now_or_never()
+    }
+
+    /// `Err` if the server rejected the 0-RTT data; `Ok` while undecided.
+    fn check(&self) -> Result<(), StreamErrorIncoming> {
+        match self.is_accepted() {
+            Some(false) => Err(StreamErrorIncoming::ConnectionErrorIncoming {
+                connection_error: zero_rtt_rejected(),
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
+impl fmt::Debug for ZeroRtt {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("ZeroRtt").field(&self.is_accepted()).finish()
+    }
+}
+
+/// The server rejected the 0-RTT data of a connection built with
+/// [`Connection::new_0rtt`]. The streams opened before the handshake
+/// completed are gone; the QUIC connection itself continues in 1-RTT.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ZeroRttRejected;
+
+impl fmt::Display for ZeroRttRejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("the server rejected the 0-RTT data")
+    }
+}
+
+impl std::error::Error for ZeroRttRejected {}
+
+fn zero_rtt_rejected() -> ConnectionErrorIncoming {
+    ConnectionErrorIncoming::Undefined(Arc::new(ZeroRttRejected))
 }
 
 impl<B> quic::Connection<B> for Connection
@@ -77,9 +177,10 @@ where
         &mut self,
         cx: &mut task::Context<'_>,
     ) -> Poll<Result<Self::BidiStream, ConnectionErrorIncoming>> {
+        ready!(self.poll_zero_rtt(cx))?;
         let (send, recv) = ready!(self.incoming_bi.poll_next_unpin(cx))
             .expect("self.incoming_bi BoxStream never returns None")
-            .map_err(|e| convert_connection_error(e))?;
+            .map_err(convert_connection_error)?;
         Poll::Ready(Ok(Self::BidiStream {
             send: Self::SendStream::new(send),
             recv: Self::RecvStream::new(recv),
@@ -91,9 +192,10 @@ where
         &mut self,
         cx: &mut task::Context<'_>,
     ) -> Poll<Result<Self::RecvStream, ConnectionErrorIncoming>> {
+        ready!(self.poll_zero_rtt(cx))?;
         let recv = ready!(self.incoming_uni.poll_next_unpin(cx))
             .expect("self.incoming_uni BoxStream never returns None")
-            .map_err(|e| convert_connection_error(e))?;
+            .map_err(convert_connection_error)?;
         Poll::Ready(Ok(Self::RecvStream::new(recv)))
     }
 
@@ -102,6 +204,7 @@ where
             conn: self.conn.clone(),
             opening_bi: None,
             opening_uni: None,
+            zero_rtt: self.zero_rtt.clone(),
         }
     }
 }
@@ -138,6 +241,9 @@ where
         &mut self,
         cx: &mut task::Context<'_>,
     ) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
+        if let Some(zero_rtt) = &self.zero_rtt {
+            zero_rtt.check()?;
+        }
         let bi = self.opening_bi.get_or_insert_with(|| {
             Box::pin(stream::unfold(self.conn.clone(), |conn| async {
                 Some((conn.open_bi().await, conn))
@@ -159,6 +265,9 @@ where
         &mut self,
         cx: &mut task::Context<'_>,
     ) -> Poll<Result<Self::SendStream, StreamErrorIncoming>> {
+        if let Some(zero_rtt) = &self.zero_rtt {
+            zero_rtt.check()?;
+        }
         let uni = self.opening_uni.get_or_insert_with(|| {
             Box::pin(stream::unfold(self.conn.clone(), |conn| async {
                 Some((conn.open_uni().await, conn))
@@ -180,6 +289,28 @@ where
             reason,
         );
     }
+
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
+    fn close_transport(&mut self, code: u64, frame_type: Option<u64>, reason: &[u8]) {
+        close_transport(&self.conn, code, frame_type, reason);
+    }
+
+    fn hold_transmit(&self) -> Option<quic::TransmitHold> {
+        Some(quic::TransmitHold::new(self.conn.hold_transmit()))
+    }
+}
+
+/// Closes `conn` with a transport-level CONNECTION_CLOSE frame, or with an
+/// application-level close carrying `H3_NO_ERROR` for a code that does not
+/// fit a QUIC varint (quinn's `TransportErrorCode` otherwise accepts any
+/// value, real or crypto alert alike).
+fn close_transport(conn: &quinn::Connection, code: u64, frame_type: Option<u64>, reason: &[u8]) {
+    let Ok(code) = VarInt::from_u64(code) else {
+        let code = VarInt::from_u64(Code::H3_NO_ERROR.value()).expect("error code VarInt");
+        return conn.close(code, reason);
+    };
+    let frame_type = frame_type.and_then(|ty| VarInt::from_u64(ty).ok());
+    conn.close_transport(code.into(), frame_type, reason);
 }
 
 /// Stream opener backed by a Quinn connection
@@ -190,6 +321,7 @@ pub struct OpenStreams {
     conn: quinn::Connection,
     opening_bi: Option<BoxStreamSync<'static, <OpenBi<'static> as Future>::Output>>,
     opening_uni: Option<BoxStreamSync<'static, <OpenUni<'static> as Future>::Output>>,
+    zero_rtt: Option<ZeroRtt>,
 }
 
 impl<B> quic::OpenStreams<B> for OpenStreams
@@ -204,6 +336,9 @@ where
         &mut self,
         cx: &mut task::Context<'_>,
     ) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
+        if let Some(zero_rtt) = &self.zero_rtt {
+            zero_rtt.check()?;
+        }
         let bi = self.opening_bi.get_or_insert_with(|| {
             Box::pin(stream::unfold(self.conn.clone(), |conn| async {
                 Some((conn.open_bi().await, conn))
@@ -226,6 +361,9 @@ where
         &mut self,
         cx: &mut task::Context<'_>,
     ) -> Poll<Result<Self::SendStream, StreamErrorIncoming>> {
+        if let Some(zero_rtt) = &self.zero_rtt {
+            zero_rtt.check()?;
+        }
         let uni = self.opening_uni.get_or_insert_with(|| {
             Box::pin(stream::unfold(self.conn.clone(), |conn| async {
                 Some((conn.open_uni().await, conn))
@@ -247,6 +385,15 @@ where
             reason,
         );
     }
+
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
+    fn close_transport(&mut self, code: u64, frame_type: Option<u64>, reason: &[u8]) {
+        close_transport(&self.conn, code, frame_type, reason);
+    }
+
+    fn hold_transmit(&self) -> Option<quic::TransmitHold> {
+        Some(quic::TransmitHold::new(self.conn.hold_transmit()))
+    }
 }
 
 impl Clone for OpenStreams {
@@ -255,6 +402,7 @@ impl Clone for OpenStreams {
             conn: self.conn.clone(),
             opening_bi: None,
             opening_uni: None,
+            zero_rtt: self.zero_rtt.clone(),
         }
     }
 }
@@ -343,25 +491,12 @@ where
 ///
 /// Implements a [`quic::RecvStream`] backed by a [`quinn::RecvStream`].
 pub struct RecvStream {
-    stream: Option<quinn::RecvStream>,
-    read_chunk_fut: ReadChunkFuture,
+    stream: quinn::RecvStream,
 }
-
-type ReadChunkFuture = ReusableBoxFuture<
-    'static,
-    (
-        quinn::RecvStream,
-        Result<Option<quinn::Chunk>, quinn::ReadError>,
-    ),
->;
 
 impl RecvStream {
     fn new(stream: quinn::RecvStream) -> Self {
-        Self {
-            stream: Some(stream),
-            // Should only allocate once the first time it's used
-            read_chunk_fut: ReusableBoxFuture::new(async { unreachable!() }),
-        }
+        Self { stream }
     }
 }
 
@@ -373,32 +508,26 @@ impl quic::RecvStream for RecvStream {
         &mut self,
         cx: &mut task::Context<'_>,
     ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
-        if let Some(mut stream) = self.stream.take() {
-            self.read_chunk_fut.set(async move {
-                let chunk = stream.read_chunk(usize::MAX, true).await;
-                (stream, chunk)
-            })
-        };
-
-        let (stream, chunk) = ready!(self.read_chunk_fut.poll(cx));
-        self.stream = Some(stream);
+        // `read_chunk` is cancel-safe: a read that is not ready is dropped
+        // and started again by the next poll, so the stream stays at hand
+        // for `stop_sending` and `recv_id` while no data has arrived.
+        let read = std::pin::pin!(self.stream.read_chunk(usize::MAX, true));
+        let chunk = ready!(read.poll(cx));
         Poll::Ready(Ok(chunk
-            .map_err(|e| convert_read_error_to_stream_error(e))?
+            .map_err(convert_read_error_to_stream_error)?
             .map(|c| c.bytes)))
     }
 
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn stop_sending(&mut self, error_code: u64) {
         self.stream
-            .as_mut()
-            .unwrap()
             .stop(VarInt::from_u64(error_code).expect("invalid error_code"))
             .ok();
     }
 
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn recv_id(&self) -> StreamId {
-        let num: u64 = self.stream.as_ref().unwrap().id().into();
+        let num: u64 = self.stream.id().into();
 
         num.try_into().expect("invalid stream id")
     }
@@ -416,7 +545,10 @@ fn convert_read_error_to_stream_error(error: ReadError) -> StreamErrorIncoming {
         }
         error @ ReadError::ClosedStream => StreamErrorIncoming::Unknown(Box::new(error)),
         ReadError::IllegalOrderedRead => panic!("h3-quinn only performs ordered reads"),
-        error @ ReadError::ZeroRttRejected => StreamErrorIncoming::Unknown(Box::new(error)),
+        // Every stream opened before the handshake is gone.
+        ReadError::ZeroRttRejected => StreamErrorIncoming::ConnectionErrorIncoming {
+            connection_error: zero_rtt_rejected(),
+        },
     }
 }
 
@@ -430,9 +562,11 @@ fn convert_write_error_to_stream_error(error: quinn::WriteError) -> StreamErrorI
                 connection_error: convert_connection_error(connection_error),
             }
         }
-        error @ quinn::WriteError::ClosedStream | error @ quinn::WriteError::ZeroRttRejected => {
-            StreamErrorIncoming::Unknown(Box::new(error))
-        }
+        error @ quinn::WriteError::ClosedStream => StreamErrorIncoming::Unknown(Box::new(error)),
+        // Every stream opened before the handshake is gone.
+        quinn::WriteError::ZeroRttRejected => StreamErrorIncoming::ConnectionErrorIncoming {
+            connection_error: zero_rtt_rejected(),
+        },
     }
 }
 
@@ -450,7 +584,7 @@ where
 {
     fn new(stream: quinn::SendStream) -> SendStream<B> {
         Self {
-            stream: stream,
+            stream,
             writing: None,
         }
     }
@@ -466,7 +600,7 @@ where
             while data.has_remaining() {
                 let stream = Pin::new(&mut self.stream);
                 let written = ready!(stream.poll_write(cx, data.chunk()))
-                    .map_err(|err| convert_write_error_to_stream_error(err))?;
+                    .map_err(convert_write_error_to_stream_error)?;
                 data.advance(written);
             }
         }

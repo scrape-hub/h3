@@ -6,9 +6,13 @@
 // concerned, but quic traits wouldn't match between the "h3" crate that
 // comes before h3_quinn and the one that comes after and runs the tests
 #[path = "../../../h3-quinn/src/lib.rs"]
+// h3-quinn's `datagram` feature is not a feature of h3.
+#[allow(unexpected_cfgs)]
 mod h3_quinn;
 
 mod connection;
+mod fingerprint;
+mod frame_recorder;
 mod request;
 
 use std::{

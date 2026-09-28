@@ -14,7 +14,7 @@ use crate::{
     error::{internal_error::InternalConnectionError, Code},
     frame::FrameStream,
     proto::{
-        coding::{Decode as _, Encode},
+        coding::Encode,
         frame::{Frame, Settings},
         stream::StreamType,
         varint::VarInt,
@@ -57,12 +57,45 @@ pub struct WriteBuf<B> {
     len: usize,
     pos: usize,
     frame: Option<Frame<B>>,
+    /// Bytes written as they are, without a frame header (see [`Self::raw`]); mutually exclusive
+    /// with `frame`, kept as its own field rather than a fabricated `Frame` so nothing could ever
+    /// encode a frame header for it by treating it as a real frame.
+    raw: Option<Bytes>,
 }
 
 impl<B> WriteBuf<B>
 where
     B: Buf,
 {
+    /// Bytes written as they are, without a frame header. Carries the
+    /// preformatted control and QPACK stream data of a fingerprinted client.
+    pub(crate) fn raw(bytes: Bytes) -> Self {
+        Self {
+            buf: [0; WRITE_BUF_ENCODE_SIZE],
+            len: 0,
+            pos: 0,
+            frame: None,
+            raw: Some(bytes),
+        }
+    }
+
+    /// The payload past the (possibly empty) encoded header: `raw`'s bytes, or the frame's own
+    /// payload, if either applies.
+    fn payload(&self) -> Option<&dyn Buf> {
+        match &self.raw {
+            Some(raw) => Some(raw),
+            None => self.frame.as_ref().and_then(|f| f.payload()),
+        }
+    }
+
+    /// Like [`Self::payload`], mutably.
+    fn payload_mut(&mut self) -> Option<&mut dyn Buf> {
+        match &mut self.raw {
+            Some(raw) => Some(raw),
+            None => self.frame.as_mut().and_then(|f| f.payload_mut()),
+        }
+    }
+
     fn encode_stream_type(&mut self, ty: StreamType) {
         let mut buf_mut = &mut self.buf[self.len..];
 
@@ -95,6 +128,7 @@ where
             len: 0,
             pos: 0,
             frame: None,
+            raw: None,
         };
         me.encode_stream_type(ty);
         me
@@ -111,6 +145,7 @@ where
             len: 0,
             pos: 0,
             frame: None,
+            raw: None,
         };
 
         this.encode_value(header);
@@ -156,6 +191,7 @@ where
             len: 0,
             pos: 0,
             frame: None,
+            raw: None,
         };
 
         this.encode_value(header);
@@ -188,6 +224,7 @@ where
             len: 0,
             pos: 0,
             frame: Some(frame),
+            raw: None,
         };
         me.encode_frame_header();
         me
@@ -205,6 +242,7 @@ where
             len: 0,
             pos: 0,
             frame: Some(frame),
+            raw: None,
         };
         me.encode_value(ty);
         me.encode_frame_header();
@@ -217,18 +255,13 @@ where
     B: Buf,
 {
     fn remaining(&self) -> usize {
-        self.len - self.pos
-            + self
-                .frame
-                .as_ref()
-                .and_then(|f| f.payload())
-                .map_or(0, |x| x.remaining())
+        self.len - self.pos + self.payload().map_or(0, |x| x.remaining())
     }
 
     fn chunk(&self) -> &[u8] {
         if self.len - self.pos > 0 {
             &self.buf[self.pos..self.len]
-        } else if let Some(payload) = self.frame.as_ref().and_then(|f| f.payload()) {
+        } else if let Some(payload) = self.payload() {
             payload.chunk()
         } else {
             &[]
@@ -243,7 +276,7 @@ where
             cnt -= advanced;
         }
 
-        if let Some(payload) = self.frame.as_mut().and_then(|f| f.payload_mut()) {
+        if let Some(payload) = self.payload_mut() {
             payload.advance(cnt);
         }
     }
@@ -324,9 +357,9 @@ where
                 Err(StreamErrorIncoming::StreamTerminated { error_code }) => {
                     Some(StreamEnd::Reset(error_code))
                 }
-                Err(StreamErrorIncoming::Unknown(err)) => {
+                Err(StreamErrorIncoming::Unknown(_err)) => {
                     #[cfg(feature = "tracing")]
-                    tracing::error!("Unknown error when reading stream {}", err);
+                    tracing::error!("Unknown error when reading stream {}", _err);
 
                     Some(StreamEnd::Other)
                 }
@@ -383,7 +416,7 @@ where
 
 enum StreamEnd {
     EndOfStream,
-    Reset(u64),
+    Reset(#[allow(dead_code)] u64),
     // if the quic layer returns an unknown error
     Other,
 }
@@ -412,6 +445,8 @@ pin_project! {
         //
         // Data may still be available as buffered
         eos: bool,
+        // An error `fin_received` ran into, for the next read
+        error: Option<StreamErrorIncoming>,
         stream: S,
         _marker: PhantomData<B>,
     }
@@ -432,6 +467,7 @@ impl<S, B> BufRecvStream<S, B> {
         Self {
             buf: BufList::new(),
             eos: false,
+            error: None,
             stream,
             _marker: PhantomData,
         }
@@ -443,6 +479,12 @@ impl<B, S: RecvStream> BufRecvStream<S, B> {
     ///
     /// Returns `true` if the end of the stream is reached.
     pub fn poll_read(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool, StreamErrorIncoming>> {
+        if let Some(error) = self.error.take() {
+            return Poll::Ready(Err(error));
+        }
+        if self.eos {
+            return Poll::Ready(Ok(true));
+        }
         let data = ready!(self.stream.poll_data(cx))?;
 
         if let Some(mut data) = data {
@@ -480,6 +522,30 @@ impl<B, S: RecvStream> BufRecvStream<S, B> {
     pub fn is_eos(&self) -> bool {
         self.eos
     }
+
+    /// Whether the peer has finished the stream, as far as can be told
+    /// without waiting: reads what has arrived into the buffer while it
+    /// holds less than `limit` bytes. An error is kept for the next read.
+    ///
+    /// Polls with a no-op waker, since no `Context` is available at its own
+    /// call sites (inside an async fn body, before any real poll). This
+    /// silently replaces whatever waker the stream's implementation had
+    /// registered for a previous, real poll; it is only safe because every
+    /// caller polls again with its own real waker before anything needs to
+    /// wake it (e.g. `poll_recv_data`, called after this from `recv_response`).
+    /// Do not call this without also re-polling for real afterward.
+    pub(crate) fn fin_received(&mut self, limit: usize) -> bool {
+        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        while !self.eos && self.error.is_none() && self.buf.remaining() < limit {
+            match self.stream.poll_data(&mut cx) {
+                Poll::Ready(Ok(Some(mut data))) => self.buf.push_bytes(&mut data),
+                Poll::Ready(Ok(None)) => self.eos = true,
+                Poll::Ready(Err(error)) => self.error = Some(error),
+                Poll::Pending => break,
+            }
+        }
+        self.eos
+    }
 }
 
 impl<S: RecvStream, B> RecvStream for BufRecvStream<S, B> {
@@ -492,6 +558,12 @@ impl<S: RecvStream, B> RecvStream for BufRecvStream<S, B> {
         // There is data buffered, return that immediately
         if let Some(chunk) = self.buf.take_first_chunk() {
             return Poll::Ready(Ok(Some(chunk)));
+        }
+        if let Some(error) = self.error.take() {
+            return Poll::Ready(Err(error));
+        }
+        if self.eos {
+            return Poll::Ready(Ok(None));
         }
 
         if let Some(mut data) = ready!(self.stream.poll_data(cx))? {
@@ -574,12 +646,14 @@ where
                 // Sending is not buffered
                 buf: BufList::new(),
                 eos: self.eos,
+                error: None,
                 stream: send,
                 _marker: PhantomData,
             },
             BufRecvStream {
                 buf: self.buf,
                 eos: self.eos,
+                error: self.error,
                 stream: recv,
                 _marker: PhantomData,
             },
@@ -603,7 +677,7 @@ where
         // If there is data available *do not* poll for more data, as that may suspend indefinitely
         // if no more data is sent, causing data loss.
         if !p.has_remaining() {
-            let eos = ready!(p.poll_read(cx).map_err(|err| convert_to_std_io_error(err)))?;
+            let eos = ready!(p.poll_read(cx).map_err(convert_to_std_io_error))?;
             if eos {
                 return Poll::Ready(Ok(0));
             }
@@ -638,7 +712,7 @@ where
         // If there is data available *do not* poll for more data, as that may suspend indefinitely
         // if no more data is sent, causing data loss.
         if !p.has_remaining() {
-            let eos = ready!(p.poll_read(cx).map_err(|err| convert_to_std_io_error(err)))?;
+            let eos = ready!(p.poll_read(cx).map_err(convert_to_std_io_error))?;
             if eos {
                 return Poll::Ready(Ok(()));
             }
@@ -667,8 +741,7 @@ where
         mut buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let p = &mut *self;
-        p.poll_send(cx, &mut buf)
-            .map_err(|err| convert_to_std_io_error(err))
+        p.poll_send(cx, &mut buf).map_err(convert_to_std_io_error)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -677,8 +750,7 @@ where
 
     fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let p = &mut *self;
-        p.poll_finish(cx)
-            .map_err(|err| convert_to_std_io_error(err))
+        p.poll_finish(cx).map_err(convert_to_std_io_error)
     }
 }
 
@@ -693,8 +765,7 @@ where
         mut buf: &[u8],
     ) -> Poll<std::io::Result<usize>> {
         let p = &mut *self;
-        p.poll_send(cx, &mut buf)
-            .map_err(|err| convert_to_std_io_error(err))
+        p.poll_send(cx, &mut buf).map_err(convert_to_std_io_error)
     }
 
     fn poll_flush(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<std::io::Result<()>> {
@@ -703,8 +774,7 @@ where
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
         let p = &mut *self;
-        p.poll_finish(cx)
-            .map_err(|err| convert_to_std_io_error(err))
+        p.poll_finish(cx).map_err(convert_to_std_io_error)
     }
 }
 
@@ -730,6 +800,70 @@ mod tests {
 
         let id = w.get_var().unwrap();
         println!("Got id: {id}");
+    }
+
+    #[test]
+    fn write_buf_raw() {
+        let mut wbuf = WriteBuf::<Bytes>::raw(Bytes::from_static(b"\x00\x04\x00"));
+
+        assert_eq!(wbuf.remaining(), 3);
+        assert_eq!(wbuf.chunk(), b"\x00\x04\x00");
+        wbuf.advance(2);
+        assert_eq!(wbuf.chunk(), b"\x00");
+        wbuf.advance(1);
+        assert_eq!(wbuf.remaining(), 0);
+    }
+
+    /// A receive stream that yields `reads`, then waits.
+    struct Scripted(std::collections::VecDeque<Result<Option<Bytes>, StreamErrorIncoming>>);
+
+    impl RecvStream for Scripted {
+        type Buf = Bytes;
+
+        fn poll_data(
+            &mut self,
+            _: &mut Context<'_>,
+        ) -> Poll<Result<Option<Bytes>, StreamErrorIncoming>> {
+            self.0.pop_front().map_or(Poll::Pending, Poll::Ready)
+        }
+
+        fn stop_sending(&mut self, _: u64) {}
+
+        fn recv_id(&self) -> quic::StreamId {
+            0u64.try_into().unwrap()
+        }
+    }
+
+    fn scripted(
+        reads: Vec<Result<Option<Bytes>, StreamErrorIncoming>>,
+    ) -> BufRecvStream<Scripted, Bytes> {
+        BufRecvStream::new(Scripted(reads.into()))
+    }
+
+    #[test]
+    fn fin_received_reads_ahead_without_losing_anything() {
+        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
+        let data = || Ok(Some(Bytes::from_static(b"data")));
+
+        let mut stream = scripted(vec![data(), data(), Ok(None)]);
+        assert!(stream.fin_received(1024));
+        assert_eq!(stream.buf().remaining(), 8);
+        assert!(matches!(stream.poll_read(&mut cx), Poll::Ready(Ok(true))));
+
+        // At most `limit` bytes are read ahead.
+        let mut stream = scripted(vec![data(), data(), Ok(None)]);
+        assert!(!stream.fin_received(4));
+        assert_eq!(stream.buf().remaining(), 4);
+
+        // An error is kept for the next read.
+        let reset = Err(StreamErrorIncoming::StreamTerminated { error_code: 7 });
+        let mut stream = scripted(vec![data(), reset]);
+        assert!(!stream.fin_received(1024));
+        assert!(matches!(
+            stream.poll_read(&mut cx),
+            Poll::Ready(Err(StreamErrorIncoming::StreamTerminated { error_code: 7 }))
+        ));
+        assert!(matches!(stream.poll_read(&mut cx), Poll::Pending));
     }
 
     #[test]

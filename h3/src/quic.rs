@@ -165,6 +165,52 @@ pub trait OpenStreams<B: Buf> {
 
     /// Close the connection immediately
     fn close(&mut self, code: crate::error::Code, reason: &[u8]);
+
+    /// Close the connection immediately with a transport-level
+    /// CONNECTION_CLOSE frame (type 0x1c, RFC 9000 section 19.19) carrying
+    /// the transport error `code`, the type of the frame that caused the
+    /// error (`frame_type`, 0 when `None`) and `reason`.
+    ///
+    /// The default implementation closes with an application-level close
+    /// carrying `H3_NO_ERROR` and `reason` instead, for QUIC implementations
+    /// that cannot send a transport close.
+    fn close_transport(&mut self, code: u64, frame_type: Option<u64>, reason: &[u8]) {
+        let _ = (code, frame_type);
+        self.close(crate::error::Code::H3_NO_ERROR, reason);
+    }
+
+    /// Hold back the transmission of the connection's packets until the
+    /// returned guard is dropped, so that data written to several streams
+    /// in the meantime goes out together, as a browser puts a request's
+    /// frames into one packet.
+    ///
+    /// `None` if the QUIC implementation cannot hold back transmission (the
+    /// default). An implementation should bound how long a hold lasts.
+    fn hold_transmit(&self) -> Option<TransmitHold> {
+        None
+    }
+}
+
+/// Holds back the transmission of a QUIC connection while it lives; see
+/// [`OpenStreams::hold_transmit`].
+pub struct TransmitHold {
+    _guard: Box<dyn Send + Sync>,
+}
+
+impl TransmitHold {
+    /// Wraps the guard of a QUIC implementation, which lets the connection
+    /// transmit again when it is dropped.
+    pub fn new<G: Send + Sync + 'static>(guard: G) -> Self {
+        Self {
+            _guard: Box::new(guard),
+        }
+    }
+}
+
+impl Debug for TransmitHold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("TransmitHold")
+    }
 }
 
 /// A trait describing the "send" actions of a QUIC stream.

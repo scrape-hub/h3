@@ -2,12 +2,12 @@
 
 use std::{
     borrow::Cow,
-    sync::{atomic::AtomicBool, OnceLock},
+    sync::{atomic::AtomicBool, Arc, Mutex, OnceLock},
 };
 
 use futures_util::task::AtomicWaker;
 
-use crate::{config::Settings, error::internal_error::ErrorOrigin};
+use crate::{config::Settings, error::internal_error::ErrorOrigin, fingerprint};
 
 #[derive(Debug)]
 /// This struct represents the shared state of the h3 connection and the stream structs
@@ -20,6 +20,8 @@ pub struct SharedState {
     closing: AtomicBool,
     /// Waker for the connection
     waker: AtomicWaker,
+    /// QPACK and control stream state of a fingerprinted client
+    fingerprint: Option<Arc<Mutex<fingerprint::state::State>>>,
 }
 
 impl Default for SharedState {
@@ -29,7 +31,34 @@ impl Default for SharedState {
             connection_error: OnceLock::new(),
             closing: AtomicBool::new(false),
             waker: AtomicWaker::new(),
+            fingerprint: None,
         }
+    }
+}
+
+impl SharedState {
+    /// The shared state of a fingerprinted client.
+    pub(crate) fn with_fingerprint(state: fingerprint::state::State) -> Self {
+        Self {
+            fingerprint: Some(Arc::new(Mutex::new(state))),
+            ..Default::default()
+        }
+    }
+
+    /// The state of a fingerprinted client, `None` otherwise.
+    pub(crate) fn fingerprint(&self) -> Option<&Mutex<fingerprint::state::State>> {
+        self.fingerprint.as_deref()
+    }
+
+    /// An owned handle to the state of a fingerprinted client, `None`
+    /// otherwise. Used once, at connection setup, to build the
+    /// [`fingerprint::state::Fingerprinted`] that `ConnectionInner` and
+    /// `SendRequest` each keep paired with their own unidirectional streams,
+    /// so that later code never has to re-derive (and `.expect()`) this from
+    /// `SharedState` alongside a sibling field that might, in principle,
+    /// disagree with it.
+    pub(crate) fn fingerprint_arc(&self) -> Option<Arc<Mutex<fingerprint::state::State>>> {
+        self.fingerprint.clone()
     }
 }
 
@@ -67,7 +96,7 @@ pub trait ConnectionState {
     }
 
     /// Get the settings
-    fn settings(&self) -> Cow<Settings> {
+    fn settings(&self) -> Cow<'_, Settings> {
         //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.4.2
         //# Each endpoint SHOULD use
         //# these initial values to send messages before the peer's SETTINGS
@@ -76,7 +105,7 @@ pub trait ConnectionState {
         self.shared_state()
             .settings
             .get()
-            .map(|s| Cow::Borrowed(s))
+            .map(Cow::Borrowed)
             .unwrap_or_default()
     }
     /// Set the connection to closing

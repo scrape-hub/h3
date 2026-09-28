@@ -10,7 +10,8 @@ use bytes::{Buf, Bytes};
 use crate::{
     config::Config,
     connection::ConnectionInner,
-    error::ConnectionError,
+    error::{connection_error_creators::CloseRawQuicConnection, ConnectionError},
+    fingerprint::{self, ClientFingerprint, PeerSettings},
     quic::{self},
     shared_state::SharedState,
 };
@@ -61,12 +62,16 @@ where
 /// ```
 pub struct Builder {
     config: Config,
+    fingerprint: Option<ClientFingerprint>,
+    zero_rtt_settings: Option<PeerSettings>,
 }
 
 impl Builder {
     pub(super) fn new() -> Self {
         Builder {
             config: Default::default(),
+            fingerprint: None,
+            zero_rtt_settings: None,
         }
     }
 
@@ -111,10 +116,65 @@ impl Builder {
         self
     }
 
+    /// Makes the client behave on the wire like the client `fingerprint`
+    /// describes; see [`crate::fingerprint`].
+    ///
+    /// The fingerprint's SETTINGS replace the ones derived from
+    /// [`Self::max_field_section_size`], [`Self::enable_datagram`] and
+    /// [`Self::enable_extended_connect`], and [`Self::send_grease`] has no
+    /// effect.
+    ///
+    /// [`Self::build`] fails with `H3_SETTINGS_ERROR`, and closes the QUIC
+    /// connection, for a fingerprint whose SETTINGS or reserved frame
+    /// cannot be sent: a number beyond the range of a QUIC varint, a
+    /// setting identifier that occurs twice or one reserved for HTTP/2
+    /// (RFC 9114 section 7.2.4.1).
+    ///
+    /// # Examples
+    /// ```rust
+    /// # use h3::quic;
+    /// # async fn doc<C, O, B>(quic: C)
+    /// # where
+    /// #   C: quic::Connection<B, OpenStreams = O>,
+    /// #   O: quic::OpenStreams<B>,
+    /// #   B: bytes::Buf,
+    /// # {
+    /// use h3::fingerprint::{ClientFingerprint, PseudoHeader};
+    ///
+    /// let mut firefox = ClientFingerprint::firefox();
+    /// // Any field of a preset can be changed.
+    /// firefox.pseudo_order = vec![PseudoHeader::Method, PseudoHeader::Path];
+    /// let (driver, send_request) = h3::client::builder()
+    ///     .fingerprint(firefox)
+    ///     .build(quic)
+    ///     .await
+    ///     .expect("Failed to build connection");
+    /// # }
+    /// ```
+    pub fn fingerprint(&mut self, fingerprint: ClientFingerprint) -> &mut Self {
+        self.fingerprint = Some(fingerprint);
+        self
+    }
+
+    /// Server settings remembered from an earlier connection, for a
+    /// connection that sends 0-RTT data (RFC 9114 section 7.2.4.2). The
+    /// QPACK encoder of a fingerprinted client uses them until the server's
+    /// SETTINGS frame arrives, which must not contradict them. Settings the
+    /// encoder cannot use (a table capacity or blocked-stream limit it
+    /// rejects) are ignored, and the connection starts as without them.
+    ///
+    /// Get them from [`SendRequest::peer_settings`] and store them with the
+    /// session ticket. Without a [fingerprint](Self::fingerprint) they are
+    /// ignored.
+    pub fn zero_rtt_settings(&mut self, settings: PeerSettings) -> &mut Self {
+        self.zero_rtt_settings = Some(settings);
+        self
+    }
+
     /// Create a new HTTP/3 client from a `quic` connection
     pub async fn build<C, O, B>(
         &mut self,
-        quic: C,
+        mut quic: C,
     ) -> Result<(Connection<C, B>, SendRequest<O, B>), ConnectionError>
     where
         C: quic::Connection<B, OpenStreams = O>,
@@ -122,18 +182,36 @@ impl Builder {
         B: Buf,
     {
         let open = quic.opener();
-        let shared = SharedState::default();
+        let (shared, max_field_section_size) = match &self.fingerprint {
+            Some(fingerprint) => {
+                let state = match fingerprint::state::State::new(
+                    fingerprint.clone(),
+                    self.zero_rtt_settings.clone(),
+                ) {
+                    Ok(state) => state,
+                    Err(error) => return Err(quic.close_raw_connection_with_h3_error(error)),
+                };
+                let max_field_section_size = state.max_field_section_size();
+                (SharedState::with_fingerprint(state), max_field_section_size)
+            }
+            None => (
+                SharedState::default(),
+                self.config.settings.max_field_section_size,
+            ),
+        };
 
         let conn_state = Arc::new(shared);
 
         let inner = ConnectionInner::new(quic, conn_state.clone(), self.config).await?;
+        let fingerprint = inner.fingerprint_streams();
         let send_request = SendRequest {
             open,
             conn_state,
-            max_field_section_size: self.config.settings.max_field_section_size,
+            max_field_section_size,
             sender_count: Arc::new(AtomicUsize::new(1)),
-            send_grease_frame: self.config.send_grease,
+            send_grease_frame: self.config.send_grease && fingerprint.is_none(),
             _buf: PhantomData,
+            fingerprint,
         };
 
         Ok((

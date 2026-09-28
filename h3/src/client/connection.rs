@@ -16,15 +16,21 @@ use tracing::{info, instrument, trace};
 use crate::{
     connection::{self, ConnectionInner},
     error::{
-        connection_error_creators::CloseStream, internal_error::InternalConnectionError, Code,
-        ConnectionError, StreamError,
+        connection_error_creators::CloseStream,
+        internal_error::{ErrorOrigin, InternalConnectionError},
+        Code, ConnectionError, StreamError,
+    },
+    fingerprint::{
+        self,
+        state::{lock, CancelOnDrop, Fingerprinted, PendingSection},
+        ConnectionClose, PeerSettings, PseudoOrder, UniStream,
     },
     frame::FrameStream,
     proto::{frame::Frame, headers::Header, push::PushId},
     qpack,
-    quic::{self, StreamId},
+    quic::{self, SendStream as _, StreamId},
     shared_state::{ConnectionState, SharedState},
-    stream::{self, BufRecvStream},
+    stream::{self, BufRecvStream, WriteBuf},
 };
 
 use super::stream::RequestStream;
@@ -41,7 +47,9 @@ use super::stream::RequestStream;
 ///
 /// Existing instances are atomically counted internally, so whenever all of them have been
 /// dropped, the connection will be automatically closed with HTTP/3 connection error code
-/// `HTTP_NO_ERROR = 0`.
+/// `HTTP_NO_ERROR = 0`. A fingerprinted client does what its
+/// [`ClientFingerprint::close_on_drop`](crate::fingerprint::ClientFingerprint::close_on_drop)
+/// says instead.
 ///
 /// # Examples
 ///
@@ -118,6 +126,9 @@ where
     pub(super) sender_count: Arc<AtomicUsize>,
     pub(super) _buf: PhantomData<fn(B)>,
     pub(super) send_grease_frame: bool,
+    /// The state and unidirectional streams of a fingerprinted client; see
+    /// [`Fingerprinted`].
+    pub(super) fingerprint: Option<Fingerprinted<T::SendStream>>,
 }
 
 impl<T, B> ConnectionState for SendRequest<T, B>
@@ -148,6 +159,42 @@ where
         &mut self,
         req: http::Request<()>,
     ) -> Result<RequestStream<T::BidiStream, B>, StreamError> {
+        self.send(req, false).await
+    }
+
+    /// Send an HTTP/3 request without a body: the request stream is finished
+    /// right after its HEADERS frame is handed to QUIC, without returning to
+    /// the caller in between.
+    ///
+    /// With [`send_request()`] followed by [`RequestStream::finish()`], the
+    /// QUIC implementation may transmit the HEADERS frame before the end of
+    /// the stream is known, and the FIN goes out later in a STREAM frame of
+    /// its own. Browsers send a body-less request as one STREAM frame that
+    /// carries the HEADERS frame and the FIN. A fingerprinted client writes
+    /// the request while holding back QUIC's transmission (see the module
+    /// documentation of [`crate::fingerprint`]), which makes that certain
+    /// with a QUIC implementation that supports it.
+    ///
+    /// The returned stream only receives the response; do not call
+    /// [`RequestStream::finish()`], [`RequestStream::send_data()`] or
+    /// [`RequestStream::send_trailers()`] on it.
+    ///
+    /// [`send_request()`]: Self::send_request
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
+    pub async fn send_request_and_finish(
+        &mut self,
+        req: http::Request<()>,
+    ) -> Result<RequestStream<T::BidiStream, B>, StreamError> {
+        self.send(req, true).await
+    }
+
+    /// Sends the request, and finishes the stream after the HEADERS frame
+    /// if `finish` is set.
+    async fn send(
+        &mut self,
+        req: http::Request<()>,
+        finish: bool,
+    ) -> Result<RequestStream<T::BidiStream, B>, StreamError> {
         if let Some(error) = self.check_peer_connection_closing() {
             return Err(error);
         };
@@ -160,12 +207,19 @@ where
             extensions,
             ..
         } = parts;
+        let pseudo_order = extensions.get::<PseudoOrder>().cloned();
         let headers = Header::request(method, uri, headers, extensions).map_err(|_e| {
             self.handle_connection_error_on_stream(InternalConnectionError {
                 code: Code::H3_INTERNAL_ERROR,
                 message: "Failed to build request headers".to_string(),
             })
         })?;
+
+        if let Some(fp) = self.fingerprint.clone() {
+            return self
+                .send_request_fingerprinted(fp, headers, pseudo_order, finish)
+                .await;
+        }
 
         //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
         //= type=implication
@@ -214,7 +268,7 @@ where
             .await
             .map_err(|e| self.handle_quic_stream_error(e))?;
 
-        let request_stream = RequestStream {
+        let mut request_stream = RequestStream {
             inner: connection::RequestStream::new(
                 FrameStream::new(BufRecvStream::new(stream)),
                 self.max_field_section_size,
@@ -224,7 +278,195 @@ where
         };
         // send the grease frame only once
         self.send_grease_frame = false;
+        if finish {
+            request_stream.finish().await?;
+        }
         Ok(request_stream)
+    }
+
+    /// Close the connection at once, as the client does when it shuts down:
+    /// as [`ClientFingerprint::close_on_shutdown`] says, with upstream's
+    /// application close (`H3_NO_ERROR`) for a client without fingerprint.
+    /// The connection driver sends the close; requests still open fail.
+    ///
+    /// A fingerprint that leaves connections to the idle timeout at shutdown
+    /// ([`ConnectionClose::IdleTimeout`]) sends nothing here.
+    ///
+    /// [`ClientFingerprint::close_on_shutdown`]: crate::fingerprint::ClientFingerprint::close_on_shutdown
+    pub fn close_connection(&self) {
+        self.end_connection(true);
+    }
+
+    /// Ends the connection as the fingerprint says for a client that shuts
+    /// down (`shutdown`) or drops its last `SendRequest`.
+    fn end_connection(&self, shutdown: bool) {
+        let close = match self.conn_state.fingerprint() {
+            Some(state) => lock(state).connection_close(shutdown),
+            None => ConnectionClose::upstream(),
+        };
+        match close {
+            // The connection ends when its idle timeout expires.
+            ConnectionClose::IdleTimeout => {}
+            ConnectionClose::Application { code, reason } => {
+                self.set_conn_error_and_wake(InternalConnectionError::new(code, reason));
+            }
+            ConnectionClose::Transport {
+                code,
+                frame_type,
+                reason,
+            } => {
+                self.set_conn_error_and_wake(ErrorOrigin::TransportClose {
+                    code,
+                    frame_type,
+                    reason,
+                });
+            }
+        }
+    }
+
+    /// The server's settings once its SETTINGS frame arrived, to be
+    /// remembered for 0-RTT (see
+    /// [`Builder::zero_rtt_settings`](super::Builder::zero_rtt_settings)).
+    /// Only a fingerprinted client records them.
+    pub fn peer_settings(&self) -> Option<PeerSettings> {
+        self.conn_state
+            .fingerprint()
+            .and_then(|state| lock(state).peer_settings())
+    }
+
+    /// Waits for the server's SETTINGS frame and returns what
+    /// [`Self::peer_settings`] returns then. `None` without a fingerprint
+    /// or if the connection fails first. The connection driver has to be
+    /// polled for the settings to arrive; bound the wait with a timeout.
+    pub async fn peer_settings_ready(&self) -> Option<PeerSettings> {
+        future::poll_fn(|cx| self.poll_peer_settings(cx)).await
+    }
+
+    /// Polls for the server's settings; see [`Self::peer_settings_ready`].
+    pub fn poll_peer_settings(&self, cx: &mut Context<'_>) -> Poll<Option<PeerSettings>> {
+        let Some(state) = self.conn_state.fingerprint() else {
+            return Poll::Ready(None);
+        };
+        let mut state = lock(state);
+        if let Some(settings) = state.peer_settings() {
+            return Poll::Ready(Some(settings));
+        }
+        // The closed check and the parking of `cx`'s waker on a miss happen
+        // under the same lock as `on_peer_settings`/`close`'s wake, so a
+        // connection error set right in between can never park a waker that
+        // nothing will wake again.
+        if state.wait_for_settings(cx.waker()) {
+            Poll::Pending
+        } else {
+            Poll::Ready(None)
+        }
+    }
+
+    /// `send_request` of a fingerprinted client: the field section comes
+    /// from the connection's QPACK encoder, and its encoder-stream
+    /// instructions and PRIORITY_UPDATE frame are handed to QUIC in the
+    /// order of the fingerprint. With `finish`, the stream is finished
+    /// right after the HEADERS frame.
+    async fn send_request_fingerprinted(
+        &mut self,
+        fp: Fingerprinted<T::SendStream>,
+        headers: Header,
+        pseudo_order: Option<PseudoOrder>,
+        finish: bool,
+    ) -> Result<RequestStream<T::BidiStream, B>, StreamError> {
+        let lines = match pseudo_order {
+            Some(PseudoOrder(order)) => headers.lines(&order),
+            None => headers.lines(lock(&fp.state).pseudo_order()),
+        };
+
+        // RFC 9114 section 4.2.2: a header section larger than the peer's
+        // limit is not sent.
+        let mem_size = fingerprint::field_section_size(&lines);
+        let peer_max_field_section_size = self.settings().max_field_section_size;
+        if mem_size > peer_max_field_section_size {
+            return Err(StreamError::HeaderTooBig {
+                actual_size: mem_size,
+                max_size: peer_max_field_section_size,
+            });
+        }
+
+        // RFC 9114 section 4.1: one request per stream.
+        let mut stream = future::poll_fn(|cx| self.open.poll_open_bidi(cx))
+            .await
+            .map_err(|e| self.handle_quic_stream_error(e))?;
+        let stream_id = stream.send_id().into_inner();
+
+        // QUIC transmits the request's frames once all are written, so that
+        // they share a packet as in the browsers. The hold starts before the
+        // encoder queues anything, as the connection driver may write queued
+        // bytes to QUIC at any time. It stays held across the stream write
+        // and (with `finish`) `poll_finish` below. Bounding how long that can
+        // block, including releasing it early once a write needs peer flow
+        // control (including the local send-window cap) to proceed, is the
+        // QUIC implementation's job (see `OpenStreams::hold_transmit`'s doc).
+        let hold = self.open.hold_transmit();
+        let (frame, encoder_first) = {
+            let mut state = lock(&fp.state);
+            (
+                state.encode_request(stream_id, &lines),
+                state.encoder_before_headers(),
+            )
+        };
+        let pending = PendingSection::new(self.conn_state.clone(), stream_id);
+        let first: &[UniStream] = if encoder_first {
+            &[UniStream::Control, UniStream::QpackEncoder]
+        } else {
+            &[UniStream::Control]
+        };
+        self.flush_fingerprint(&fp, first).await?;
+
+        // The whole frame in one write, so that QUIC does not see its header
+        // without its payload.
+        stream::write(&mut stream, WriteBuf::raw(frame))
+            .await
+            .map_err(|e| self.handle_quic_stream_error(e))?;
+        pending.sent();
+        if finish {
+            // Before anything else, so that the FIN is known when QUIC
+            // builds a STREAM frame from the HEADERS frame.
+            future::poll_fn(|cx| stream.poll_finish(cx))
+                .await
+                .map_err(|e| self.handle_quic_stream_error(e))?;
+        }
+
+        if !encoder_first {
+            self.flush_fingerprint(&fp, &[UniStream::QpackEncoder])
+                .await?;
+        }
+        drop(hold);
+
+        let mut inner = connection::RequestStream::new(
+            FrameStream::new(BufRecvStream::new(stream)),
+            self.max_field_section_size,
+            self.conn_state.clone(),
+            false,
+        );
+        inner.qpack_cancel = Some(CancelOnDrop::new(self.conn_state.clone(), stream_id));
+        Ok(RequestStream { inner })
+    }
+
+    /// Hands what waits for `which` to QUIC; the connection driver writes
+    /// what QUIC does not take at once.
+    async fn flush_fingerprint(
+        &mut self,
+        fp: &Fingerprinted<T::SendStream>,
+        which: &[UniStream],
+    ) -> Result<(), StreamError> {
+        let result =
+            future::poll_fn(|cx| Poll::Ready(lock(&fp.uni).poll_flush(&fp.state, which, cx))).await;
+        match result {
+            Poll::Ready(Ok(())) => Ok(()),
+            Poll::Pending => {
+                self.waker().wake();
+                Ok(())
+            }
+            Poll::Ready(Err(error)) => Err(self.handle_error_on_stream(error.into())),
+        }
     }
 }
 
@@ -244,6 +486,7 @@ where
             sender_count: self.sender_count.clone(),
             _buf: PhantomData,
             send_grease_frame: self.send_grease_frame,
+            fingerprint: self.fingerprint.clone(),
         }
     }
 }
@@ -259,10 +502,7 @@ where
             .fetch_sub(1, std::sync::atomic::Ordering::AcqRel)
             == 1
         {
-            self.handle_connection_error_on_stream(InternalConnectionError::new(
-                Code::H3_NO_ERROR,
-                "Connection closed by client".to_string(),
-            ));
+            self.end_connection(false);
         }
     }
 }
@@ -419,7 +659,6 @@ where
                 Ok(Frame::Settings(_)) => {
                     #[cfg(feature = "tracing")]
                     trace!("Got settings");
-                    ()
                 }
 
                 Ok(Frame::Goaway(id)) => {
@@ -465,6 +704,12 @@ where
                     return Poll::Ready(connection_error);
                 }
             }
+        }
+
+        // After the control stream, as SETTINGS may have produced QPACK
+        // encoder instructions.
+        if let Err(error) = self.inner.poll_fingerprint(cx) {
+            return Poll::Ready(error);
         }
 
         //= https://www.rfc-editor.org/rfc/rfc9114#section-6.1

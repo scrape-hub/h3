@@ -11,7 +11,7 @@ use http::{
     Extensions, HeaderMap, Method, StatusCode,
 };
 
-use crate::{ext::Protocol, qpack::HeaderField};
+use crate::{ext::Protocol, fingerprint::PseudoHeader, qpack::HeaderField};
 
 #[derive(Debug)]
 #[cfg_attr(test, derive(PartialEq, Clone))]
@@ -119,6 +119,69 @@ impl Header {
 
     pub fn into_fields(self) -> HeaderMap {
         self.fields
+    }
+
+    /// The field lines: the pseudo-header fields of a request in `order`,
+    /// those missing from it in the order `:method`, `:scheme`,
+    /// `:authority`, `:path`, `:protocol`, then the regular fields in the
+    /// order of the `HeaderMap`. Borrows from `self`, which the caller keeps
+    /// alive for as long as it needs them, instead of allocating two owned
+    /// copies of every field on the hot request-sending path.
+    pub(crate) fn lines<'a>(&'a self, order: &[PseudoHeader]) -> Vec<(&'a [u8], &'a [u8])> {
+        const DEFAULT_ORDER: [PseudoHeader; 5] = [
+            PseudoHeader::Method,
+            PseudoHeader::Scheme,
+            PseudoHeader::Authority,
+            PseudoHeader::Path,
+            PseudoHeader::Protocol,
+        ];
+
+        let mut seen = [false; DEFAULT_ORDER.len()];
+        let mut lines = Vec::with_capacity(self.pseudo.len + self.fields.len());
+        for which in order.iter().chain(DEFAULT_ORDER.iter()) {
+            let index = DEFAULT_ORDER.iter().position(|w| w == which).unwrap();
+            if std::mem::replace(&mut seen[index], true) {
+                continue;
+            }
+            let line = match which {
+                PseudoHeader::Method => self
+                    .pseudo
+                    .method
+                    .as_ref()
+                    .map(|m| (&b":method"[..], m.as_str().as_bytes())),
+                PseudoHeader::Scheme => self
+                    .pseudo
+                    .scheme
+                    .as_ref()
+                    .map(|s| (&b":scheme"[..], s.as_str().as_bytes())),
+                PseudoHeader::Authority => self
+                    .pseudo
+                    .authority
+                    .as_ref()
+                    .map(|a| (&b":authority"[..], a.as_str().as_bytes())),
+                PseudoHeader::Path => self
+                    .pseudo
+                    .path
+                    .as_ref()
+                    .map(|p| (&b":path"[..], p.as_str().as_bytes())),
+                PseudoHeader::Protocol => self
+                    .pseudo
+                    .protocol
+                    .as_ref()
+                    .map(|p| (&b":protocol"[..], p.as_str().as_bytes())),
+            };
+            if let Some(line) = line {
+                lines.push(line);
+            }
+        }
+
+        // `HeaderMap::iter` (unlike its owned `IntoIterator`) yields a name reference for every
+        // value, repeating it as needed for a header with several values - no separate tracking
+        // of the last name needed here.
+        for (name, value) in self.fields.iter() {
+            lines.push((name.as_str().as_bytes(), value.as_bytes()));
+        }
+        lines
     }
 
     pub fn len(&self) -> usize {

@@ -138,6 +138,12 @@ where
         self.stream.is_eos() && !self.stream.buf().has_remaining()
     }
 
+    /// Whether the peer has finished the stream; see
+    /// [`BufRecvStream::fin_received`].
+    pub(crate) fn fin_received(&mut self, limit: usize) -> bool {
+        self.stream.fin_received(limit)
+    }
+
     fn try_recv(&mut self, cx: &mut Context<'_>) -> Poll<Result<bool, FrameStreamError>> {
         if self.stream.is_eos() {
             return Poll::Ready(Ok(true));

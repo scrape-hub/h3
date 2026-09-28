@@ -1,7 +1,7 @@
 use std::{
     convert::TryFrom,
     marker::PhantomData,
-    sync::Arc,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
@@ -21,6 +21,10 @@ use crate::{
         },
         internal_error::InternalConnectionError,
         Code, ConnectionError, StreamError,
+    },
+    fingerprint::{
+        self,
+        state::{lock, CancelOnDrop, Fingerprinted},
     },
     frame::{FrameStream, FrameStreamError},
     proto::{
@@ -58,15 +62,15 @@ where
     }
 }
 
-struct QpackStreams<C, B>
+pub(crate) struct QpackStreams<C, B>
 where
     C: quic::Connection<B>,
     B: Buf,
 {
     decoder_send: Option<C::SendStream>,
-    decoder_recv: Option<AcceptedRecvStream<C::RecvStream, B>>,
+    pub(crate) decoder_recv: Option<AcceptedRecvStream<C::RecvStream, B>>,
     encoder_send: Option<C::SendStream>,
-    encoder_recv: Option<AcceptedRecvStream<C::RecvStream, B>>,
+    pub(crate) encoder_recv: Option<AcceptedRecvStream<C::RecvStream, B>>,
 }
 
 #[allow(missing_docs)]
@@ -78,9 +82,10 @@ where
     pub shared: Arc<SharedState>,
     /// TODO: breaking encapsulation just to see if we can get this to work, will fix before merging
     pub conn: C,
-    control_send: C::SendStream,
+    /// `None` for a fingerprinted client, whose streams are in `fingerprint`.
+    control_send: Option<C::SendStream>,
     control_recv: Option<FrameStream<C::RecvStream, B>>,
-    qpack_streams: QpackStreams<C, B>,
+    pub(crate) qpack_streams: QpackStreams<C, B>,
     /// Buffers incoming uni/recv streams which have yet to be claimed.
     ///
     /// This is opposed to discarding them by returning in `poll_accept_recv`, which may cause them to be missed by something else polling.
@@ -102,7 +107,7 @@ where
     /// implementation to choose what stream or datagram to discard.
     accepted_streams: AcceptedStreams<C, B>,
     pending_recv_streams: Vec<Option<AcceptRecvStream<C::RecvStream, B>>>,
-    got_peer_settings: bool,
+    pub(crate) got_peer_settings: bool,
     pub(crate) handled_connection_error: Option<ConnectionError>,
     pub send_grease_frame: bool,
     // tells if the grease steam should be sent
@@ -110,6 +115,12 @@ where
     // step of the grease sending poll fn
     grease_step: GreaseStatus<C::SendStream, B>,
     pub config: Config,
+    /// The state and unidirectional streams of a fingerprinted client,
+    /// typed as streams of `C::OpenStreams` so that `SendRequest` can share
+    /// them; see [`Fingerprinted`].
+    #[allow(clippy::type_complexity)]
+    pub(crate) fingerprint:
+        Option<Fingerprinted<<C::OpenStreams as quic::OpenStreams<B>>::SendStream>>,
 }
 
 impl<B, C> ConnectionState for ConnectionInner<C, B>
@@ -192,10 +203,14 @@ where
 
         let mut decoder_send = Option::take(&mut self.qpack_streams.decoder_send);
         let mut encoder_send = Option::take(&mut self.qpack_streams.encoder_send);
+        let control_send = self
+            .control_send
+            .as_mut()
+            .expect("control stream of a client without fingerprint");
 
         let (control, ..) = future::join3(
             stream::write(
-                &mut self.control_send,
+                control_send,
                 WriteBuf::from(UniStreamHeader::Control(settings)),
             ),
             async {
@@ -247,6 +262,10 @@ where
         shared: Arc<SharedState>,
         config: Config,
     ) -> Result<Self, ConnectionError> {
+        if let Some(state) = shared.fingerprint_arc() {
+            return Self::new_fingerprinted(conn, shared, state, config).await;
+        }
+
         //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2
         //# Endpoints SHOULD create the HTTP control stream as well as the
         //# unidirectional streams required by mandatory extensions (such as the
@@ -304,7 +323,7 @@ where
         let mut conn_inner = Self {
             shared,
             conn,
-            control_send: control_send,
+            control_send: Some(control_send),
             control_recv: None,
             qpack_streams,
             handled_connection_error: None,
@@ -317,8 +336,52 @@ where
             send_grease_stream_flag: config.send_grease,
             // start at first step
             grease_step: GreaseStatus::NotStarted(PhantomData),
+            fingerprint: None,
         };
         conn_inner.send_control_stream_headers().await?;
+
+        Ok(conn_inner)
+    }
+
+    /// Initiates the connection of a fingerprinted client: opens the
+    /// unidirectional streams in the configured order and writes what the
+    /// client sends first.
+    async fn new_fingerprinted(
+        mut conn: C,
+        shared: Arc<SharedState>,
+        state: Arc<Mutex<fingerprint::state::State>>,
+        config: Config,
+    ) -> Result<Self, ConnectionError> {
+        let (streams, order) = fingerprint::driver::open_uni_streams(&mut conn, &state).await?;
+        let fp = Fingerprinted {
+            state,
+            uni: fingerprint::driver::share(streams),
+        };
+
+        let mut conn_inner = Self {
+            shared,
+            conn,
+            control_send: None,
+            control_recv: None,
+            qpack_streams: QpackStreams {
+                decoder_send: None,
+                decoder_recv: None,
+                encoder_send: None,
+                encoder_recv: None,
+            },
+            handled_connection_error: None,
+            pending_recv_streams: Vec::with_capacity(3),
+            got_peer_settings: false,
+            // The fingerprint decides about reserved settings and frames.
+            send_grease_frame: false,
+            config,
+            accepted_streams: Default::default(),
+            send_grease_stream_flag: false,
+            grease_step: GreaseStatus::NotStarted(PhantomData),
+            fingerprint: Some(fp.clone()),
+        };
+
+        conn_inner.start_fingerprint(&fp, &order).await?;
 
         Ok(conn_inner)
     }
@@ -343,13 +406,23 @@ where
         *sent_closing = Some(max_id);
         self.set_closing();
 
+        if let Some(fp) = self.fingerprint.clone() {
+            return self
+                .goaway_fingerprinted(fp, VarInt::from(max_id).into_inner())
+                .await;
+        }
+        let control_send = self
+            .control_send
+            .as_mut()
+            .expect("control stream of a client without fingerprint");
+
         //= https://www.rfc-editor.org/rfc/rfc9114#section-3.3
         //# When either endpoint chooses to close the HTTP/3
         //# connection, the terminating endpoint SHOULD first send a GOAWAY frame
         //# (Section 5.2) so that both endpoints can reliably determine whether
         //# previously sent frames have been processed and gracefully complete or
         //# terminate any necessary remaining tasks.
-        match stream::write(&mut self.control_send, Frame::Goaway(max_id.into())).await {
+        match stream::write(control_send, Frame::Goaway(max_id.into())).await {
             Ok(()) => Ok(()),
             Err(StreamErrorIncoming::ConnectionErrorIncoming { connection_error }) => {
                 Err(self.handle_connection_error(connection_error))
@@ -399,17 +472,13 @@ where
         let _ = self.poll_connection_error(cx)?;
 
         // Get all currently pending streams
-        loop {
-            match self
-                .conn
-                .poll_accept_recv(cx)
-                .map_err(|e| self.handle_connection_error(e))?
-            {
-                Poll::Ready(stream) => self
-                    .pending_recv_streams
-                    .push(Some(AcceptRecvStream::new(stream))),
-                Poll::Pending => break,
-            }
+        while let Poll::Ready(stream) = self
+            .conn
+            .poll_accept_recv(cx)
+            .map_err(|e| self.handle_connection_error(e))?
+        {
+            self.pending_recv_streams
+                .push(Some(AcceptRecvStream::new(stream)));
         }
 
         for stream in self.pending_recv_streams.iter_mut().filter(|s| s.is_some()) {
@@ -589,6 +658,13 @@ where
 
                     self.got_peer_settings = true;
                     self.set_settings((&settings).into());
+                    let fingerprint = self
+                        .shared
+                        .fingerprint()
+                        .map(|state| lock(state).on_peer_settings(&settings));
+                    if let Some(Err(error)) = fingerprint {
+                        return Poll::Ready(Err(self.handle_connection_error(error)));
+                    }
 
                     Frame::Settings(settings)
                 } else {
@@ -817,6 +893,8 @@ pub struct RequestStream<S, B> {
     pub(super) conn_state: Arc<SharedState>,
     pub(super) max_field_section_size: u64,
     send_grease_frame: bool,
+    /// Receiving side of a fingerprinted client's request
+    pub(crate) qpack_cancel: Option<CancelOnDrop>,
 }
 
 impl<S, B> RequestStream<S, B> {
@@ -833,6 +911,7 @@ impl<S, B> RequestStream<S, B> {
             max_field_section_size,
             trailers: None,
             send_grease_frame: grease,
+            qpack_cancel: None,
         }
     }
 }
@@ -845,30 +924,57 @@ impl<S, B> ConnectionState for RequestStream<S, B> {
 
 impl<S, B> CloseStream for RequestStream<S, B> {}
 
+/// How much buffered data a fingerprinted client reads ahead, without
+/// waiting, to find out whether the server has finished a response.
+const FIN_LOOKAHEAD: usize = 64 * 1024;
+
 impl<S, B> RequestStream<S, B>
 where
     S: quic::RecvStream,
 {
+    /// A fingerprinted client cancels an abandoned request on the QPACK
+    /// decoder stream only if its FIN has not arrived, as quiche does
+    /// (`!fin_received()`). This looks for the FIN in what has arrived so
+    /// far, reading at most [`FIN_LOOKAHEAD`] bytes ahead.
+    pub(crate) fn note_fin(&mut self) {
+        if let Some(cancel) = &mut self.qpack_cancel {
+            if cancel.armed() && self.stream.fin_received(FIN_LOOKAHEAD) {
+                cancel.disarm();
+            }
+        }
+    }
+
     /// Receive some of the request body.
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub fn poll_recv_data(
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<impl Buf>, StreamError>> {
-        if !self.stream.has_data() {
+        // A DATA frame may carry no payload (Cloudflare ends every response
+        // with one); it is skipped, so that `None` only means the end of the
+        // body. Bounded by the peer's flow control: a run of empty DATA
+        // frames packed into one window is drained in one call, but the peer
+        // can't grow that run without sending more window first.
+        while !self.stream.has_data() {
             match ready!(self.stream.poll_next(cx)) {
                 Err(frame_stream_error) => {
                     return Poll::Ready(Err(
                         self.handle_frame_stream_error_on_request_stream(frame_stream_error)
                     ))
                 }
-                Ok(None) => return Poll::Ready(Ok(None)),
+                Ok(None) => {
+                    if let Some(cancel) = &mut self.qpack_cancel {
+                        cancel.disarm();
+                    }
+                    return Poll::Ready(Ok(None));
+                }
                 Ok(Some(Frame::Headers(encoded))) => {
                     self.trailers = Some(encoded);
                     // Received trailers, no more data expected
                     return Poll::Ready(Ok(None));
                 }
-                Ok(Some(Frame::Data { .. })) => (),
+                // Its payload is read next, or the next frame if it has none.
+                Ok(Some(Frame::Data { .. })) => {}
                 Ok(Some(other_frame)) => {
                     //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
                     //# Receipt of an invalid sequence of frames MUST be treated as a
@@ -923,7 +1029,12 @@ where
                         self.handle_frame_stream_error_on_request_stream(frame_stream_error)
                     ))
                 }
-                Ok(None) => return Poll::Ready(Ok(None)),
+                Ok(None) => {
+                    if let Some(cancel) = &mut self.qpack_cancel {
+                        cancel.disarm();
+                    }
+                    return Poll::Ready(Ok(None));
+                }
                 Ok(Some(Frame::Headers(encoded))) => encoded,
                 Ok(Some(other_frame)) => {
                     //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1
@@ -990,27 +1101,40 @@ where
             }
         }
 
-        let qpack::Decoded { fields, .. } =
-            match qpack::decode_stateless(&mut trailers, self.max_field_section_size) {
-                //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
-                //# An HTTP/3 implementation MAY impose a limit on the maximum size of
-                //# the message header it will accept on an individual HTTP message.
-                Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => {
-                    return Poll::Ready(Err(StreamError::HeaderTooBig {
-                        actual_size: cancel_size,
-                        max_size: self.max_field_section_size,
-                    }));
+        let decoded = if let Some(state) = self.conn_state.fingerprint_arc() {
+            match self.poll_decode_fingerprinted(cx, &trailers, &state) {
+                Poll::Ready(decoded) => decoded,
+                Poll::Pending => {
+                    self.trailers = Some(trailers);
+                    return Poll::Pending;
                 }
-                Ok(decoded) => decoded,
-                Err(_e) => {
-                    return Poll::Ready(Err(self.handle_connection_error_on_stream(
-                        InternalConnectionError {
-                            code: Code::QPACK_DECOMPRESSION_FAILED,
-                            message: "Failed to decode trailers".to_string(),
-                        },
-                    )))
-                }
-            };
+            }
+        } else {
+            qpack::decode_stateless(&mut trailers, self.max_field_section_size)
+        };
+        if let Some(cancel) = &mut self.qpack_cancel {
+            cancel.disarm();
+        }
+        let qpack::Decoded { fields, .. } = match decoded {
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
+            //# An HTTP/3 implementation MAY impose a limit on the maximum size of
+            //# the message header it will accept on an individual HTTP message.
+            Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => {
+                return Poll::Ready(Err(StreamError::HeaderTooBig {
+                    actual_size: cancel_size,
+                    max_size: self.max_field_section_size,
+                }));
+            }
+            Ok(decoded) => decoded,
+            Err(_e) => {
+                return Poll::Ready(Err(self.handle_connection_error_on_stream(
+                    InternalConnectionError {
+                        code: Code::QPACK_DECOMPRESSION_FAILED,
+                        message: "Failed to decode trailers".to_string(),
+                    },
+                )))
+            }
+        };
 
         Poll::Ready(Ok(Some(
             Header::try_from(fields)
@@ -1028,7 +1152,11 @@ where
     #[allow(missing_docs)]
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub fn stop_sending(&mut self, err_code: Code) {
+        self.note_fin();
         self.stream.stop_sending(err_code);
+        if let Some(cancel) = &mut self.qpack_cancel {
+            cancel.cancel();
+        }
     }
 }
 
@@ -1057,13 +1185,19 @@ where
         //# converted to lowercase prior to their encoding.
         let mut block = BytesMut::new();
 
-        let mem_size =
+        let mem_size = if let Some(state) = self.conn_state.fingerprint() {
+            let header = Header::trailer(trailers);
+            let lines = header.lines(&[]);
+            block.extend_from_slice(&lock(state).encode_trailers(&lines));
+            fingerprint::field_section_size(&lines)
+        } else {
             qpack::encode_stateless(&mut block, Header::trailer(trailers)).map_err(|_e| {
                 self.handle_connection_error_on_stream(InternalConnectionError {
                     code: Code::H3_INTERNAL_ERROR,
                     message: "Failed to encode trailers".to_string(),
                 })
-            })?;
+            })?
+        };
 
         let max_mem_size = self.settings().max_field_section_size;
 
@@ -1140,6 +1274,7 @@ where
                 conn_state: self.conn_state.clone(),
                 max_field_section_size: 0,
                 send_grease_frame: self.send_grease_frame,
+                qpack_cancel: None,
             },
             RequestStream {
                 stream: recv,
@@ -1147,6 +1282,7 @@ where
                 conn_state: self.conn_state,
                 max_field_section_size: self.max_field_section_size,
                 send_grease_frame: self.send_grease_frame,
+                qpack_cancel: self.qpack_cancel,
             },
         )
     }

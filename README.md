@@ -6,6 +6,10 @@ An async HTTP/3 implementation.
 [![CI](https://github.com/hyperium/h3/workflows/CI/badge.svg)](https://github.com/hyperium/h3/actions?query=workflow%3ACI)
 [![Discord chat](https://img.shields.io/discord/500028886025895936.svg?logo=discord)](https://discord.gg/q5mVhMD)
 
+## This fork
+
+A fork of [hyperium/h3](https://github.com/hyperium/h3) at h3 0.0.8 / h3-quinn 0.0.10. It adds an opt-in client fingerprint: `h3::client::Builder::fingerprint` makes a client reproduce the HTTP/3 behaviour of Chrome, Firefox or Safari on the wire (SETTINGS including reserved settings, the reserved frame on the control stream, PRIORITY_UPDATE, pseudo-header order, QPACK with the dynamic-table policies of quiche, neqo and Apple's encoder, timing of the unidirectional streams, which frames share a packet, the end of a connection). See the [`fingerprint`](./h3/src/fingerprint/mod.rs) module. `SendRequest::send_request_and_finish` sends a request without a body with the FIN in the STREAM frame of its HEADERS frame. The QPACK encoders of the fingerprint and parts of its decoder, settings and priority handling are ported from [quiche](https://github.com/google/quiche) (BSD-3-Clause) and [neqo](https://github.com/mozilla/neqo) (MIT or Apache-2.0); see [THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md) and the [licenses](./licenses) directory. h3-quinn gains client 0-RTT support (`Connection::new_0rtt`) and requires the scrape-hub/quinn fork (`Connection::hold_transmit`, `Connection::close_transport`), which the workspace patches in from that fork's git repository. Without a fingerprint, h3 behaves as upstream.
+
 This crate provides an [HTTP/3][spec] implementation that is generic over a provided QUIC transport. This allows the project to focus on just HTTP/3, while letting users pick their QUIC implementation based on their specific needs. It includes client and server APIs. Check the original [design][] for more details.
 
 [spec]: https://www.rfc-editor.org/rfc/rfc9114
@@ -78,4 +82,6 @@ You can see the results at (https://interop.seemann.io/).
 
 ## License
 
-h3 is provided under the MIT license. See [LICENSE](LICENSE).
+h3 is provided under the MIT license. See [LICENSE](LICENSE). This fork also
+ports code under the BSD-3-Clause license (see the [This fork](#this-fork)
+section); see [THIRD-PARTY-NOTICES.md](./THIRD-PARTY-NOTICES.md).

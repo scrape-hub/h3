@@ -8,15 +8,15 @@ mod block;
 mod dynamic;
 mod field;
 mod parse_error;
-mod static_;
+pub(crate) mod static_;
 mod stream;
 mod vas;
 
 mod decoder;
 mod encoder;
 
-mod prefix_int;
-mod prefix_string;
+pub(crate) mod prefix_int;
+pub(crate) mod prefix_string;
 
 #[cfg(test)]
 mod tests;

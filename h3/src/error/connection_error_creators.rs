@@ -47,6 +47,13 @@ where
             ErrorOrigin::Quic(ConnectionErrorIncoming::InternalError(ref reason)) => {
                 self.close_connection(Code::H3_INTERNAL_ERROR, reason.clone())
             }
+            ErrorOrigin::TransportClose {
+                code,
+                frame_type,
+                ref reason,
+            } => self
+                .conn
+                .close_transport(code, frame_type, reason.as_bytes()),
 
             // All other path do not need to close the connection
             _ => (),
@@ -60,6 +67,11 @@ where
     fn convert_to_connection_error(&mut self, error: ErrorOrigin) -> ConnectionError {
         let error = convert_to_connection_error(error);
         self.handled_connection_error = Some(error.clone());
+        if let Some(state) = self.shared.fingerprint() {
+            // Request streams waiting for QPACK inserts or the server's
+            // settings see the error now.
+            crate::fingerprint::state::lock(state).close();
+        }
         error
     }
 
@@ -85,7 +97,7 @@ where
     }
 
     /// Close the connection
-    pub fn close_connection(&mut self, code: Code, reason: String) -> () {
+    pub fn close_connection(&mut self, code: Code, reason: String) {
         self.conn.close(code, reason.as_bytes())
     }
 }
@@ -101,6 +113,15 @@ fn convert_to_connection_error(error: ErrorOrigin) -> ConnectionError {
         },
         ErrorOrigin::Quic(ConnectionErrorIncoming::Timeout) => ConnectionError::Timeout,
         ErrorOrigin::Quic(connection_error) => ConnectionError::Remote(connection_error),
+        ErrorOrigin::TransportClose { code, reason, .. } => ConnectionError::Local {
+            error: LocalError::Application {
+                code: match code {
+                    0 => Code::H3_NO_ERROR,
+                    _ => Code::H3_INTERNAL_ERROR,
+                },
+                reason,
+            },
+        },
     }
 }
 
@@ -111,7 +132,12 @@ pub trait CloseStream: ConnectionState {
         &mut self,
         internal_error: InternalConnectionError,
     ) -> StreamError {
-        let err = self.set_conn_error_and_wake(internal_error);
+        self.handle_error_on_stream(internal_error.into())
+    }
+
+    /// Handles a connection error of any origin on a stream
+    fn handle_error_on_stream(&mut self, error: ErrorOrigin) -> StreamError {
+        let err = self.set_conn_error_and_wake(error);
         StreamError::ConnectionError(convert_to_connection_error(err))
     }
 
@@ -151,8 +177,7 @@ pub(crate) trait CloseRawQuicConnection<B: Buf>: quic::Connection<B> {
                     reason: reason.to_string(),
                 };
                 self.close(Code::H3_INTERNAL_ERROR, reason.as_bytes());
-                let conn_error = ConnectionError::Local { error: local_error };
-                conn_error
+                ConnectionError::Local { error: local_error }
             }
             _ => ConnectionError::Remote(error),
         }
@@ -196,7 +221,7 @@ where
         match error {
             FrameStreamError::Quic(error) => self.handle_quic_stream_error(error),
             FrameStreamError::Proto(frame_error) => self.handle_connection_error_on_stream(
-                InternalConnectionError::got_frame_error(frame_error).into(),
+                InternalConnectionError::got_frame_error(frame_error),
             ),
             FrameStreamError::UnexpectedEnd => {
                 self.handle_connection_error_on_stream(InternalConnectionError::new(

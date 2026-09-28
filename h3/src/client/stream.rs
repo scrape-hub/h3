@@ -124,7 +124,13 @@ where
         //# H3_GENERAL_PROTOCOL_ERROR.
 
         let decoded = if let Frame::Headers(ref mut encoded) = frame {
-            match qpack::decode_stateless(encoded, self.inner.max_field_section_size) {
+            let decoded = if let Some(state) = self.inner.conn_state.fingerprint_arc() {
+                future::poll_fn(|cx| self.inner.poll_decode_fingerprinted(cx, encoded, &state))
+                    .await
+            } else {
+                qpack::decode_stateless(encoded, self.inner.max_field_section_size)
+            };
+            match decoded {
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
                 //# An HTTP/3 implementation MAY impose a limit on the maximum size of
                 //# the message header it will accept on an individual HTTP message.
@@ -181,6 +187,10 @@ where
         *resp.headers_mut() = headers;
         *resp.version_mut() = http::Version::HTTP_3;
 
+        // A response without a body often comes with the FIN, which a
+        // fingerprinted client needs to know about if the stream is dropped
+        // without reading on (a HEAD request, for example).
+        self.inner.note_fin();
         Ok(resp)
     }
 
@@ -212,10 +222,8 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<HeaderMap>, StreamError>> {
         let res = self.inner.poll_recv_trailers(cx);
-        if let Poll::Ready(Err(e)) = &res {
-            if let StreamError::HeaderTooBig { .. } = e {
-                self.inner.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
-            }
+        if let Poll::Ready(Err(StreamError::HeaderTooBig { .. })) = &res {
+            self.inner.stream.stop_sending(Code::H3_REQUEST_CANCELLED);
         }
         res
     }
@@ -225,7 +233,7 @@ where
     pub fn stop_sending(&mut self, error_code: Code) {
         // TODO take by value to prevent any further call as this request is cancelled
         // rename `cancel()` ?
-        self.inner.stream.stop_sending(error_code)
+        self.inner.stop_sending(error_code)
     }
 
     /// Returns the underlying stream id

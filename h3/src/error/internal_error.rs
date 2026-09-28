@@ -72,6 +72,16 @@ pub enum ErrorOrigin {
     Internal(InternalConnectionError),
     /// Quick layer error
     Quic(ConnectionErrorIncoming),
+    /// The local endpoint closes the connection with a transport-level
+    /// CONNECTION_CLOSE frame
+    TransportClose {
+        /// The QUIC transport error code
+        code: u64,
+        /// The type of the frame that caused the error
+        frame_type: Option<u64>,
+        /// The reason phrase
+        reason: String,
+    },
 }
 
 impl Display for ErrorOrigin {
@@ -79,6 +89,9 @@ impl Display for ErrorOrigin {
         match self {
             ErrorOrigin::Internal(error) => write!(f, "Internal Error: {}", error.message),
             ErrorOrigin::Quic(error) => write!(f, "Quic Error: {:?}", error),
+            ErrorOrigin::TransportClose { code, reason, .. } => {
+                write!(f, "Transport Close: {:#x} {}", code, reason)
+            }
         }
     }
 }
