@@ -378,9 +378,9 @@ impl State {
     /// the HEADERS frame; instructions of several requests keep the order in
     /// which they were encoded.
     pub(crate) fn encode_request(&mut self, stream_id: u64, lines: &[(&[u8], &[u8])]) -> Bytes {
-        if self.fingerprint.priority_update {
-            // QuicSpdyStream::MaybeSendPriorityUpdateFrame: a priority other
-            // than the default goes out, serialized by quiche.
+        if let Some(style) = self.fingerprint.priority_update {
+            // QuicSpdyStream::MaybeSendPriorityUpdateFrame, neqo's initial
+            // priority update: a priority other than the default goes out.
             let values: Vec<&[u8]> = lines
                 .iter()
                 .filter(|(name, _)| *name == b"priority")
@@ -390,7 +390,8 @@ impl State {
                 let value = values.join(&b","[..]);
                 if let Some(priority) = Priority::parse(&value) {
                     if priority != Priority::DEFAULT {
-                        let frame = wire::priority_update_frame(stream_id, &priority.serialize());
+                        let value = priority.serialize(style);
+                        let frame = wire::priority_update_frame(stream_id, &value);
                         self.control.extend_from_slice(&frame);
                     }
                 }

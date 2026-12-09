@@ -484,9 +484,13 @@ async fn qpack_round_trip(fingerprint: ClientFingerprint) {
         state.start().unwrap();
         let mut control = state.take(UniStream::Control);
         control.remove(0); // type, consumed by the server
-        if fingerprint.priority_update {
+        if let Some(style) = fingerprint.priority_update {
+            let value: &[u8] = match style {
+                crate::fingerprint::PriorityUpdate::Quiche => b"u=0, i",
+                crate::fingerprint::PriorityUpdate::Neqo => b"u=0,i",
+            };
             for stream_id in [0, 4, 8] {
-                control.extend(wire::priority_update_frame(stream_id, b"u=0, i"));
+                control.extend(wire::priority_update_frame(stream_id, value));
             }
         }
         assert_eq!(seen.control, control);

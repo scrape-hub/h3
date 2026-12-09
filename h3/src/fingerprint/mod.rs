@@ -104,6 +104,17 @@ pub(crate) mod tests;
 
 use crate::error::Code;
 
+/// How a stack writes the priority of a PRIORITY_UPDATE frame: `u=N` unless
+/// the urgency is 3, `i` if incremental.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PriorityUpdate {
+    /// quiche (Chromium): the members separated by `", "` (`u=0, i`).
+    Quiche,
+    /// neqo 0.36 on (Firefox 162 on): the members separated by `","`
+    /// (`u=0,i`).
+    Neqo,
+}
+
 /// Setting identifiers commonly found in client SETTINGS frames.
 pub mod setting {
     /// `SETTINGS_QPACK_MAX_TABLE_CAPACITY` (RFC 9204). Its value is the
@@ -146,13 +157,11 @@ pub struct ClientFingerprint {
     pub grease_frame: Option<GreaseFrame>,
     /// Send a PRIORITY_UPDATE frame (RFC 9218) on the control stream before
     /// a request whose `priority` header field holds a priority other than
-    /// the default (urgency 3, not incremental), as quiche does. The header
-    /// field is read as quiche reads a priority field value (`u` from 0 to
-    /// 7, `i` a boolean, anything else ignored); the frame carries the
-    /// priority as quiche writes it (`u=N` unless 3, `i` if incremental,
-    /// separated by `", "`), which is the header's value for Chrome's
-    /// headers.
-    pub priority_update: bool,
+    /// the default (urgency 3, not incremental), as quiche and neqo 0.36
+    /// do. The header field is read as quiche reads a priority field value
+    /// (`u` from 0 to 7, `i` a boolean, anything else ignored); the frame
+    /// carries the priority as the stack writes it ([`PriorityUpdate`]).
+    pub priority_update: Option<PriorityUpdate>,
     /// Order of the request pseudo-header fields. Pseudo-header fields a
     /// request has but the list lacks follow in the order `:method`,
     /// `:scheme`, `:authority`, `:path`, `:protocol`. A request can override
@@ -185,7 +194,7 @@ impl ClientFingerprint {
             settings,
             grease_setting: None,
             grease_frame: None,
-            priority_update: false,
+            priority_update: None,
             pseudo_order: vec![
                 PseudoHeader::Method,
                 PseudoHeader::Scheme,
@@ -251,7 +260,7 @@ impl ClientFingerprint {
                 position: GreasePosition::SortedById,
             }),
             grease_frame: Some(GreaseFrame::Chromium),
-            priority_update: true,
+            priority_update: Some(PriorityUpdate::Quiche),
             pseudo_order: vec![
                 PseudoHeader::Method,
                 PseudoHeader::Authority,
@@ -310,7 +319,7 @@ impl ClientFingerprint {
             ],
             grease_setting: None,
             grease_frame: Some(GreaseFrame::Neqo),
-            priority_update: false,
+            priority_update: None,
             pseudo_order: vec![
                 PseudoHeader::Method,
                 PseudoHeader::Scheme,
@@ -376,7 +385,7 @@ impl ClientFingerprint {
                 position: GreasePosition::SortedById,
             }),
             grease_frame: None,
-            priority_update: false,
+            priority_update: None,
             pseudo_order: vec![
                 PseudoHeader::Method,
                 PseudoHeader::Scheme,

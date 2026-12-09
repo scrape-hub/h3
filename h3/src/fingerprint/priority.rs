@@ -65,9 +65,9 @@ impl Priority {
         Some(priority)
     }
 
-    /// The field value quiche writes for this priority: `u` unless it is 3,
-    /// `i` if incremental, joined by `", "`.
-    pub(crate) fn serialize(&self) -> Vec<u8> {
+    /// The field value the stack writes for this priority: `u` unless it is
+    /// 3, `i` if incremental, joined by `", "` (quiche) or `","` (neqo).
+    pub(crate) fn serialize(&self, style: super::PriorityUpdate) -> Vec<u8> {
         let mut members = Vec::new();
         if self.urgency != Self::DEFAULT.urgency && self.urgency <= 7 {
             members.push(format!("u={}", self.urgency));
@@ -75,7 +75,11 @@ impl Priority {
         if self.incremental {
             members.push("i".to_string());
         }
-        members.join(", ").into_bytes()
+        let separator = match style {
+            super::PriorityUpdate::Quiche => ", ",
+            super::PriorityUpdate::Neqo => ",",
+        };
+        members.join(separator).into_bytes()
     }
 }
 
@@ -124,10 +128,16 @@ mod tests {
 
     #[test]
     fn serialize() {
-        assert_eq!(p(4, true).serialize(), b"u=4, i");
-        assert_eq!(p(0, true).serialize(), b"u=0, i");
-        assert_eq!(p(1, false).serialize(), b"u=1");
-        assert_eq!(p(3, true).serialize(), b"i");
-        assert_eq!(Priority::DEFAULT.serialize(), b"");
+        let quiche = super::super::PriorityUpdate::Quiche;
+        assert_eq!(p(4, true).serialize(quiche), b"u=4, i");
+        assert_eq!(p(0, true).serialize(quiche), b"u=0, i");
+        assert_eq!(p(1, false).serialize(quiche), b"u=1");
+        assert_eq!(p(3, true).serialize(quiche), b"i");
+        assert_eq!(Priority::DEFAULT.serialize(quiche), b"");
+        // neqo's `Display for Priority` (neqo-http3 0.36).
+        let neqo = super::super::PriorityUpdate::Neqo;
+        assert_eq!(p(0, true).serialize(neqo), b"u=0,i");
+        assert_eq!(p(5, false).serialize(neqo), b"u=5");
+        assert_eq!(p(3, true).serialize(neqo), b"i");
     }
 }

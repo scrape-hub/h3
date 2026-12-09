@@ -11,10 +11,11 @@ upstream's own changes are in the `changelog-*.md` files.
 - h3: the `fingerprint` module and `client::Builder::fingerprint`, an
   opt-in client fingerprint that reproduces a client's HTTP/3 behaviour on
   the wire: SETTINGS with arbitrary and reserved settings, a reserved frame
-  on the control stream, PRIORITY_UPDATE frames, the pseudo-header order,
-  QPACK encoders with the dynamic-table policies of quiche, neqo and
-  Apple's encoder, a decoder with a dynamic table, and the order and
-  timing of the unidirectional streams. `ClientFingerprint::chrome` and
+  on the control stream, PRIORITY_UPDATE frames in the format of quiche or
+  neqo (`u=0, i` or `u=0,i`), the pseudo-header order, QPACK encoders
+  with the dynamic-table policies of quiche, neqo and Apple's encoder, a
+  decoder with a dynamic table, and the order and timing of the
+  unidirectional streams. `ClientFingerprint::chrome` and
   `ClientFingerprint::firefox` reproduce Chrome 153 and Firefox 156;
   `ClientFingerprint::safari` reproduces Safari 26.6.2 and 27.0 on macOS.
   A fingerprint with a setting or frame type outside the varint range, a
