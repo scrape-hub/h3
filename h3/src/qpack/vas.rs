@@ -1,73 +1,72 @@
-//! https://www.rfc-editor.org/rfc/rfc9204.html#name-absolute-indexing
-//! https://www.rfc-editor.org/rfc/rfc9204.html#name-relative-indexing
-//! https://www.rfc-editor.org/rfc/rfc9204.html#name-post-base-indexing
-//!  # Virtually infinite address space mapper.
-//!
-//!  It can be described as an infinitive growable list, with a visibility
-//!  window that can only move in the direction of insertion.
-//!
-//!  ```text
-//!  Origin          Visible window
-//!  /\         /===========^===========\
-//!  ++++-------+ - + - + - + - + - + - +
-//!  ||||       |   |   |   |   |   |   |  ==> Grow direction
-//!  ++++-------+ - + - + - + - + - + - +
-//!  \================v==================/
-//!           Full Virtual Space
-//!  ```
-//!
-//!
-//!  QPACK indexing is 1-based for absolute index, and 0-based for relative's.
-//!  Container (ex: list) indexing is 0-based.
-//!
-//!
-//!  # Basics
-//!
-//!  inserted: number of insertion
-//!  dropped : number of drop
-//!  delta   : count of available elements
-//!
-//!  abs: absolute index
-//!  rel: relative index
-//!  pos: real index in memory container
-//!  pst: post-base relative index (only with base index)
-//!
-//!  ```text
-//!    first      oldest              latest
-//!    element    insertion           insertion
-//!    (not       available           available
-//!    available) |                   |
-//!    |          |                   |
-//!    v          v                   v
-//!  + - +------+ - + - + - + - + - + - +  inserted: 21
-//!  | a |      | p | q | r | s | t | u |  dropped: 15
-//!  + - +------+ - + - + - + - + - + - +  delta: 21 - 15: 6
-//!    ^          ^                   ^
-//!    |          |                   |
-//! abs:-      abs:16              abs:21
-//! rel:-      rel:5               rel:0
-//! pos:-      pos:0               pos:6
-//!  ```
-//!
-//!
-//! # Base index
-//! A base index can arbitrary shift the relative index.
-//! The base index itself is an absolute index.
-//!
-//!  ```text
-//!                       base index: 17
-//!                       |
-//!                       v
-//!  + - +------+ - + - + - + - + - + - +  inserted: 21
-//!  | a |      | p | q | r | s | t | u |  dropped: 15
-//!  + - +------+ - + - + - + - + - + - +  delta: 21 - 15: 6
-//!    ^          ^       ^           ^
-//!    |          |       |           |
-//! abs:-      abs:16  abs:18      abs:21
-//! rel:-      rel:2   rel:0       rel:-
-//! pst:-      pst:-   pst:-       pst:2
-//! pos:-      pos:0   pos:2       pos:6
-//!  ```
+/*
+ * https://www.rfc-editor.org/rfc/rfc9204.html#name-absolute-indexing
+ * https://www.rfc-editor.org/rfc/rfc9204.html#name-relative-indexing
+ * https://www.rfc-editor.org/rfc/rfc9204.html#name-post-base-indexing
+ */
+
+/*
+ *  # Virtually infinite address space mapper.
+ *
+ *  It can be described as an infinitive growable list, with a visibility
+ *  window that can only move in the direction of insertion.
+ *
+ *  Origin          Visible window
+ *  /\         /===========^===========\
+ *  ++++-------+ - + - + - + - + - + - +
+ *  ||||       |   |   |   |   |   |   |  ==> Grow direction
+ *  ++++-------+ - + - + - + - + - + - +
+ *  \================v==================/
+ *           Full Virtual Space
+ *
+ *
+ *  QPACK indexing is 1-based for absolute index, and 0-based for relative's.
+ *  Container (ex: list) indexing is 0-based.
+ *
+ *
+ *  # Basics
+ *
+ *  inserted: number of insertion
+ *  dropped : number of drop
+ *  delta   : count of available elements
+ *
+ *  abs: absolute index
+ *  rel: relative index
+ *  pos: real index in memory container
+ *  pst: post-base relative index (only with base index)
+ *
+ *    first      oldest              latest
+ *    element    insertion           insertion
+ *    (not       available           available
+ *    available) |                   |
+ *    |          |                   |
+ *    v          v                   v
+ *  + - +------+ - + - + - + - + - + - +  inserted: 21
+ *  | a |      | p | q | r | s | t | u |  dropped: 15
+ *  + - +------+ - + - + - + - + - + - +  delta: 21 - 15: 6
+ *    ^          ^                   ^
+ *    |          |                   |
+ * abs:-      abs:16              abs:21
+ * rel:-      rel:5               rel:0
+ * pos:-      pos:0               pos:6
+ *
+ *
+ * # Base index
+ * A base index can arbitrary shift the relative index.
+ * The base index itself is an absolute index.
+ *
+ *                       base index: 17
+ *                       |
+ *                       v
+ *  + - +------+ - + - + - + - + - + - +  inserted: 21
+ *  | a |      | p | q | r | s | t | u |  dropped: 15
+ *  + - +------+ - + - + - + - + - + - +  delta: 21 - 15: 6
+ *    ^          ^       ^           ^
+ *    |          |       |           |
+ * abs:-      abs:16  abs:18      abs:21
+ * rel:-      rel:2   rel:0       rel:-
+ * pst:-      pst:-   pst:-       pst:2
+ * pos:-      pos:0   pos:2       pos:6
+ */
 
 pub type RelativeIndex = usize;
 pub type AbsoluteIndex = usize;

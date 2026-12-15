@@ -1,6 +1,6 @@
 # Changelog
 
-Changes of this fork relative to upstream h3 0.0.8 and h3-quinn 0.0.10.
+Changes of this fork relative to upstream h3 0.0.9 and h3-quinn 0.0.12.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/);
 upstream's own changes are in the `changelog-*.md` files.
 
@@ -65,7 +65,6 @@ upstream's own changes are in the `changelog-*.md` files.
   code ported from quiche and neqo carries their copyright notices;
   `THIRD-PARTY-NOTICES.md` and the `licenses` directory hold their licence
   texts.
-- h3-quinn no longer depends on tokio-util.
 
 ### Fixed
 
@@ -74,10 +73,7 @@ upstream's own changes are in the `changelog-*.md` files.
   frame in the middle of a body cut the response short, and one before the
   FIN (Cloudflare ends every response that way) left the end of the stream
   unread. Empty DATA frames are now skipped. The bug is also in
-  hyperium/h3 master at 43745ad.
-- h3-quinn: `RecvStream::stop_sending` and `recv_id` panicked while a
-  read was pending, because the pending read held the stream. Reads are
-  now started afresh on each poll (quinn's `read_chunk` is cancel-safe).
+  hyperium/h3 master at 059daa9 (h3 0.0.9).
 - The compiler warnings of Rust 1.95 and the findings of
   `cargo clippy --workspace --all-targets -- -D warnings` in upstream code.
   None changed behaviour.

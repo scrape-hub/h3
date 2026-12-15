@@ -267,7 +267,8 @@ impl Iterator for HeaderIter {
 impl TryFrom<Vec<HeaderField>> for Header {
     type Error = HeaderError;
     fn try_from(headers: Vec<HeaderField>) -> Result<Self, Self::Error> {
-        let mut fields = HeaderMap::with_capacity(headers.len());
+        let mut fields = HeaderMap::try_with_capacity(headers.len())
+            .map_err(|_| HeaderError::HeaderMapCapacityExceeded)?;
         let mut pseudo = Pseudo::default();
         let mut regular_field_seen = false;
 
@@ -310,7 +311,9 @@ impl TryFrom<Vec<HeaderField>> for Header {
                 }
                 Field::Header((n, v)) => {
                     regular_field_seen = true;
-                    fields.append(n, v);
+                    fields
+                        .try_append(n, v)
+                        .map_err(|_| HeaderError::HeaderMapCapacityExceeded)?;
                 }
                 Field::Protocol(p) => {
                     set_pseudo(&mut pseudo.protocol, p, ":protocol")?;
@@ -401,6 +404,9 @@ impl Field {
                     .map_err(|_| HeaderError::invalid_value(name, value))?,
             ),
             b":protocol" => Field::Protocol(try_value(name, value)?),
+            //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3
+            //# Endpoints MUST treat a request or response that contains
+            //# undefined or invalid pseudo-header fields as malformed.
             _ => return Err(HeaderError::invalid_name(name)),
         })
     }
@@ -480,6 +486,14 @@ impl Pseudo {
             None
         };
 
+        // For standard CONNECT (that is, without :protocol pseudo-header) scheme and path
+        // are not set. See: [https://www.rfc-editor.org/rfc/rfc9114#section-4.4]
+        let (scheme, path) = if method == Method::CONNECT && protocol.is_none() {
+            (None, None)
+        } else {
+            (scheme.or(Some(Scheme::HTTPS)), Some(path))
+        };
+
         let len = 3 + authority.is_some() as usize + protocol.is_some() as usize;
 
         //= https://www.rfc-editor.org/rfc/rfc9114#section-4.3
@@ -495,9 +509,9 @@ impl Pseudo {
         //# CONNECT request; see Section 4.4.
         Self {
             method: Some(method),
-            scheme: scheme.or(Some(Scheme::HTTPS)),
+            scheme,
             authority,
-            path: Some(path),
+            path,
             status: None,
             protocol,
             len,
@@ -528,6 +542,7 @@ impl Pseudo {
 
 #[derive(Debug)]
 pub enum HeaderError {
+    HeaderMapCapacityExceeded,
     InvalidHeaderName(String),
     InvalidHeaderValue(String),
     InvalidRequest(http::Error),
@@ -566,6 +581,7 @@ impl std::error::Error for HeaderError {}
 impl fmt::Display for HeaderError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            HeaderError::HeaderMapCapacityExceeded => write!(f, "header map capacity exceeded"),
             HeaderError::InvalidHeaderName(h) => write!(f, "invalid header name: {}", h),
             HeaderError::InvalidHeaderValue(v) => write!(f, "invalid header value: {}", v),
             HeaderError::InvalidRequest(r) => write!(f, "invalid request: {}", r),
@@ -593,6 +609,15 @@ impl fmt::Display for HeaderError {
 mod tests {
     use super::*;
     use assert_matches::assert_matches;
+
+    #[test]
+    fn rejects_too_many_header_fields() {
+        let fields = vec![(b"x-test", b"value").into(); 1 << 16];
+        assert_matches!(
+            Header::try_from(fields),
+            Err(HeaderError::HeaderMapCapacityExceeded)
+        );
+    }
 
     #[test]
     fn request_has_no_authority_nor_host() {

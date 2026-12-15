@@ -508,13 +508,14 @@ where
                 //# Only one control stream per peer is permitted;
                 //# receipt of a second stream claiming to be a control stream MUST be
                 //# treated as a connection error of type H3_STREAM_CREATION_ERROR.
-                AcceptedRecvStream::Control(s) => {
+                AcceptedRecvStream::Control(mut s) => {
                     if self.control_recv.is_some() {
                         return Err(self.handle_connection_error(InternalConnectionError::new(
                             Code::H3_STREAM_CREATION_ERROR,
                             "got two control streams".to_string(),
                         )));
                     }
+                    s.set_shared(self.shared.clone());
                     self.control_recv = Some(s);
                 }
                 enc @ AcceptedRecvStream::Encoder(_) => {
@@ -533,12 +534,18 @@ where
                         )));
                     }
                 }
-                AcceptedRecvStream::WebTransportUni(id, s)
+                AcceptedRecvStream::WebTransportUni(id, mut s)
                     if self.config.settings.enable_webtransport =>
                 {
                     // Store until someone else picks it up, like a webtransport session which is
                     // not yet established.
-                    self.accepted_streams.wt_uni_streams.push((id, s))
+                    if self.accepted_streams.wt_uni_streams.len()
+                        >= self.config.max_buffered_extension_streams
+                    {
+                        s.stop_sending(Code::H3_WEBTRANSPORT_BUFFERED_STREAM_REJECTED.into());
+                    } else {
+                        self.accepted_streams.wt_uni_streams.push((id, s));
+                    }
                 }
 
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2.3
@@ -546,6 +553,10 @@ where
                 //# Endpoints MUST NOT consider these streams to have any meaning upon
                 //# receipt.
                 AcceptedRecvStream::Unknown(mut stream) => {
+                    //= https://www.rfc-editor.org/rfc/rfc9114#section-9
+                    //# Implementations MUST discard data or
+                    //# abort reading on unidirectional streams that have unknown or
+                    //# unsupported types.
                     //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2
                     //# Recipients of unknown stream types MUST
                     //# either abort reading of the stream or discard incoming data without
@@ -593,7 +604,7 @@ where
             }
         };
 
-        let res = match ready!(recv.poll_next(cx)) {
+        let res = match ready!(recv.poll_next_frame(cx, !self.got_peer_settings)) {
             Err(FrameStreamError::Quic(StreamErrorIncoming::ConnectionErrorIncoming {
                 connection_error,
             })) => return Poll::Ready(Err(self.handle_connection_error(connection_error))),
@@ -679,19 +690,6 @@ where
                         ),
                     )));
                 }
-            }
-            Ok(Some(frame)) if !self.got_peer_settings => {
-                // We received a frame before the settings frame
-                //= https://www.rfc-editor.org/rfc/rfc9114#section-6.2.1
-                //# If the first frame of the control stream is any other frame
-                //# type, this MUST be treated as a connection error of type
-                //# H3_MISSING_SETTINGS.
-                return Poll::Ready(Err(self.handle_connection_error(
-                    InternalConnectionError::new(
-                        Code::H3_MISSING_SETTINGS,
-                        format!("received frame {:?} before settings", frame),
-                    ),
-                )));
             }
             Ok(Some(
                 frame @ Frame::Goaway(_)
@@ -944,7 +942,7 @@ where
         }
     }
 
-    /// Receive some of the request body.
+    /// Receive some of the request/response body.
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     pub fn poll_recv_data(
         &mut self,
@@ -1139,6 +1137,12 @@ where
         Poll::Ready(Ok(Some(
             Header::try_from(fields)
                 .map_err(|_e| {
+                    //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1.2
+                    //# Malformed requests or responses that are
+                    //# detected MUST be treated as a stream error of type H3_MESSAGE_ERROR.
+                    //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1.2
+                    //# Clients MUST NOT
+                    //# accept a malformed response.
                     self.stop_sending(Code::H3_MESSAGE_ERROR);
                     StreamError::StreamError {
                         code: Code::H3_MESSAGE_ERROR,

@@ -9,20 +9,20 @@ use std::{
     future::Future,
     pin::Pin,
     sync::Arc,
-    task::{self, Poll},
+    task::{self, ready, Poll},
 };
 
 use bytes::{Buf, Bytes};
 
-use futures::{
+use futures_util::{
     future::{FutureExt, Shared},
-    ready,
     stream::{self},
     Stream, StreamExt,
 };
 
 use quinn::ReadError;
 pub use quinn::{self, AcceptBi, AcceptUni, Endpoint, OpenBi, OpenUni, VarInt};
+use tokio_util::sync::ReusableBoxFuture;
 
 use h3::{
     error::Code,
@@ -230,27 +230,6 @@ fn convert_connection_error(e: quinn::ConnectionError) -> h3::quic::ConnectionEr
         | error @ quinn::ConnectionError::TransportError(_) => {
             ConnectionErrorIncoming::Undefined(Arc::new(error))
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::convert_connection_error;
-    use h3::quic::ConnectionErrorIncoming;
-    use quinn::{ConnectionClose, ConnectionError, TransportErrorCode};
-
-    #[test]
-    fn connection_closed_is_mapped_to_structured_variant() {
-        let error = ConnectionError::ConnectionClosed(ConnectionClose {
-            error_code: TransportErrorCode::NO_ERROR,
-            frame_type: None,
-            reason: Default::default(),
-        });
-
-        assert!(matches!(
-            convert_connection_error(error),
-            ConnectionErrorIncoming::ConnectionClosed { error_code: 0 }
-        ));
     }
 }
 
@@ -512,16 +491,48 @@ where
     }
 }
 
+impl<B> quic::Is0rtt for BidiStream<B>
+where
+    B: Buf,
+{
+    fn is_0rtt(&self) -> bool {
+        self.recv.is_0rtt()
+    }
+}
+
 /// Quinn-backed receive stream
 ///
 /// Implements a [`quic::RecvStream`] backed by a [`quinn::RecvStream`].
 pub struct RecvStream {
-    stream: quinn::RecvStream,
+    stream: Option<quinn::RecvStream>,
+    read_chunk_fut: ReadChunkFuture,
+    id: StreamId,
+    is_0rtt: bool,
+    pending_stop: Option<VarInt>,
 }
+
+type ReadChunkFuture = ReusableBoxFuture<
+    'static,
+    (
+        quinn::RecvStream,
+        Result<Option<quinn::Chunk>, quinn::ReadError>,
+    ),
+>;
 
 impl RecvStream {
     fn new(stream: quinn::RecvStream) -> Self {
-        Self { stream }
+        let id = u64::from(stream.id())
+            .try_into()
+            .expect("invalid stream id");
+        let is_0rtt = stream.is_0rtt();
+        Self {
+            stream: Some(stream),
+            // Should only allocate once the first time it's used
+            read_chunk_fut: ReusableBoxFuture::new(async { unreachable!() }),
+            id,
+            is_0rtt,
+            pending_stop: None,
+        }
     }
 }
 
@@ -533,11 +544,18 @@ impl quic::RecvStream for RecvStream {
         &mut self,
         cx: &mut task::Context<'_>,
     ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
-        // `read_chunk` is cancel-safe: a read that is not ready is dropped
-        // and started again by the next poll, so the stream stays at hand
-        // for `stop_sending` and `recv_id` while no data has arrived.
-        let read = std::pin::pin!(self.stream.read_chunk(usize::MAX, true));
-        let chunk = ready!(read.poll(cx));
+        if let Some(mut stream) = self.stream.take() {
+            self.read_chunk_fut.set(async move {
+                let chunk = stream.read_chunk(usize::MAX, true).await;
+                (stream, chunk)
+            })
+        };
+
+        let (mut stream, chunk) = ready!(self.read_chunk_fut.poll(cx));
+        if let Some(error_code) = self.pending_stop.take() {
+            let _ = stream.stop(error_code);
+        }
+        self.stream = Some(stream);
         Poll::Ready(Ok(chunk
             .map_err(convert_read_error_to_stream_error)?
             .map(|c| c.bytes)))
@@ -545,16 +563,27 @@ impl quic::RecvStream for RecvStream {
 
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn stop_sending(&mut self, error_code: u64) {
-        self.stream
-            .stop(VarInt::from_u64(error_code).expect("invalid error_code"))
-            .ok();
+        let error_code = VarInt::from_u64(error_code).expect("invalid error_code");
+        if let Some(stream) = self.stream.as_mut() {
+            let _ = stream.stop(error_code);
+        } else {
+            self.pending_stop = Some(error_code);
+        }
     }
 
     #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
     fn recv_id(&self) -> StreamId {
-        let num: u64 = self.stream.id().into();
+        self.id
+    }
+}
 
-        num.try_into().expect("invalid stream id")
+impl quic::Is0rtt for RecvStream {
+    /// Check if this stream has been opened during 0-RTT.
+    ///
+    /// In which case any non-idempotent request should be considered dangerous at the application
+    /// level. Because read data is subject to replay attacks.
+    fn is_0rtt(&self) -> bool {
+        self.is_0rtt
     }
 }
 
@@ -703,5 +732,26 @@ where
             }
             Err(err) => Poll::Ready(Err(convert_write_error_to_stream_error(err))),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::convert_connection_error;
+    use h3::quic::ConnectionErrorIncoming;
+    use quinn::{ConnectionClose, ConnectionError, TransportErrorCode};
+
+    #[test]
+    fn connection_closed_is_mapped_to_structured_variant() {
+        let error = ConnectionError::ConnectionClosed(ConnectionClose {
+            error_code: TransportErrorCode::NO_ERROR,
+            frame_type: None,
+            reason: Default::default(),
+        });
+
+        assert!(matches!(
+            convert_connection_error(error),
+            ConnectionErrorIncoming::ConnectionClosed { error_code: 0 }
+        ));
     }
 }
